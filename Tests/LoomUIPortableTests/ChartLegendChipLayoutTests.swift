@@ -1,6 +1,5 @@
 import XCTest
 @testable import LoomUI
-import LoomGeometry
 
 final class ChartLegendChipLayoutTests: XCTestCase {
     func testShouldRenderAndDisplayTitle() {
@@ -17,7 +16,10 @@ final class ChartLegendChipLayoutTests: XCTestCase {
         XCTAssertEqual(glassActive.cornerRadius, 14)
         XCTAssertEqual(glassActive.borderWidth, 1)
         XCTAssertTrue(glassActive.showsSheen)
-        XCTAssertEqual(glassActive.sheenFrame, LoomRect(x: 1, y: 1, width: 78, height: 26))
+        XCTAssertEqual(glassActive.sheenFrame.origin.x, 1)
+        XCTAssertEqual(glassActive.sheenFrame.origin.y, 1)
+        XCTAssertEqual(glassActive.sheenFrame.width, 78)
+        XCTAssertEqual(glassActive.sheenFrame.height, 26)
         XCTAssertEqual(glassActive.sheenCornerRadius, 13)
 
         let glassInactive = ChartLegendChipLayout.chipStyle(width: 80, height: 28, isGlass: true, active: false)
@@ -37,10 +39,11 @@ final class ChartLegendChipLayoutTests: XCTestCase {
     }
 
     func testLabelFrameAndShakeConstants() {
-        XCTAssertEqual(
-            ChartLegendChipLayout.labelFrame(chipWidth: 81, chipHeight: 29, labelWidth: 40, labelHeight: 14),
-            LoomRect(x: 20, y: 7, width: 40, height: 14)
-        )
+        let rect = ChartLegendChipLayout.labelFrame(chipWidth: 81, chipHeight: 29, labelWidth: 40, labelHeight: 14)
+        XCTAssertEqual(rect.origin.x, 20)
+        XCTAssertEqual(rect.origin.y, 7)
+        XCTAssertEqual(rect.width, 40)
+        XCTAssertEqual(rect.height, 14)
         XCTAssertEqual(ChartLegendChipLayout.shakeValues, [0, -5, 5, -3.5, 3.5, -1.5, 0])
         XCTAssertEqual(ChartLegendChipLayout.shakeDuration, 0.28)
         XCTAssertEqual(ChartLegendChipLayout.shakeKey, "chartLegendShake")
