@@ -34,7 +34,7 @@ public enum ChartClick: Equatable {
     }
 
     public static func onPlot(index: Int?, data: ChartData, type: ChartType, options: ChartOptions) -> ChartClick {
-        guard type != .pie, let index, index < data.count else { return .none }
+        guard type != .pie, let index, data.x.indices.contains(index) else { return .none }
         if type == .percent && options.zoomToPie { return .openPie(ChartPieZoom(around: index, in: data)) }
         guard options.zoomable && !options.zoomed else { return .none }
         return .zoom(x: data.x[index], index: index)

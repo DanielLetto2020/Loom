@@ -69,6 +69,7 @@ final class ChartZoomTests: XCTestCase {
         XCTAssertEqual(ChartClick.onPlot(index: 4, data: data, type: .line, options: options()), .none)
         XCTAssertEqual(ChartClick.onPlot(index: 4, data: data, type: .line, options: options { $0.zoomable = true; $0.zoomed = true }), .none)
         XCTAssertEqual(ChartClick.onPlot(index: nil, data: data, type: .line, options: zoomable), .none)
+        XCTAssertEqual(ChartClick.onPlot(index: -1, data: data, type: .line, options: zoomable), .none)
         XCTAssertEqual(ChartClick.onPlot(index: 10, data: data, type: .line, options: zoomable), .none)
     }
 
