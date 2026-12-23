@@ -28,6 +28,10 @@ final class GlassWavePassesTests: XCTestCase {
         XCTAssertNotNil(LoomGlassWaveRaster(size: CGSize(width: 4096, height: 4096), scale: 2, disc: false))
         XCTAssertNil(LoomGlassWaveRaster(size: CGSize(width: 4097, height: 10), scale: 2, disc: false))
         XCTAssertNil(LoomGlassWaveRaster(size: CGSize(width: 10, height: 4097), scale: 2, disc: false))
+        XCTAssertNil(LoomGlassWaveRaster(size: CGSize(width: 1e20, height: 10), scale: 1, disc: false))
+        XCTAssertNil(LoomGlassWaveRaster(size: CGSize(width: CGFloat.infinity, height: 10), scale: 1, disc: false))
+        XCTAssertNil(LoomGlassWaveRaster(size: CGSize(width: 10, height: CGFloat.nan), scale: 1, disc: false))
+        XCTAssertNil(LoomGlassWaveRaster(size: CGSize(width: 10, height: 10), scale: .infinity, disc: false))
     }
 
     func testTheAtlasGoesRoundItsPhasesAndIsFreshOnlyOnce() {

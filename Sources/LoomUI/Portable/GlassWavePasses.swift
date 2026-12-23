@@ -13,11 +13,16 @@ struct LoomGlassWaveRaster: Equatable {
     let maskWidth: Int
 
     init?(size: CGSize, scale: CGFloat, disc: Bool) {
-        guard size.width > 0, size.height > 0, scale > 0 else { return nil }
-        width = Int(ceil(size.width * scale))
-        height = Int(ceil(size.height * scale))
-        maskWidth = disc ? width : Int(ceil(size.width))
-        guard width <= 8192, height <= 8192 else { return nil }
+        guard size.width.isFinite, size.height.isFinite, scale.isFinite,
+              size.width > 0, size.height > 0, scale > 0 else { return nil }
+        let w = ceil(size.width * scale)
+        let h = ceil(size.height * scale)
+        let mw = disc ? w : ceil(size.width)
+        guard w.isFinite, h.isFinite, mw.isFinite,
+              w > 0, h > 0, w <= 8192, h <= 8192, mw < CGFloat(Int.max) else { return nil }
+        width = Int(w)
+        height = Int(h)
+        maskWidth = Int(mw)
     }
 }
 
