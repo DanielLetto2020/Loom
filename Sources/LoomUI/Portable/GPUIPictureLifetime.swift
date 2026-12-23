@@ -29,10 +29,14 @@ struct GPUIHandleSlots<Entry: AnyObject> {
         return known.entry
     }
 
-    func occupant(_ handle: UInt64) -> Entry? { entries[GPUIHandle.slot(handle)]?.entry }
+    func occupant(_ handle: UInt64) -> Entry? {
+        let slot = GPUIHandle.slot(handle)
+        return slot < entries.count ? entries[slot]?.entry : nil
+    }
 
     mutating func remove(_ handle: UInt64) {
         let slot = GPUIHandle.slot(handle)
+        guard slot < entries.count, entries[slot]?.handle == handle else { return }
         entries[slot] = nil
         free.append(slot)
     }

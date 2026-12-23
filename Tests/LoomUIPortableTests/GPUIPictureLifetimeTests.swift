@@ -41,6 +41,26 @@ final class GPUIPictureLifetimeTests: XCTestCase {
         XCTAssertEqual(GPUIHandle.slot(slots.insert(first, serial: 4)), 0)
     }
 
+    func testStaleDuplicateAndUnslottedRemovalsDoNotCorruptSlots() {
+        var slots = GPUIHandleSlots<Picture>()
+        let first = Picture(), second = Picture(), third = Picture(), fourth = Picture()
+        let a = slots.insert(first, serial: 1)
+        slots.remove(a)
+        slots.remove(a)
+        let b = slots.insert(second, serial: 2)
+        let c = slots.insert(third, serial: 3)
+        XCTAssertNotEqual(GPUIHandle.slot(b), GPUIHandle.slot(c))
+        XCTAssertTrue(slots.find(b) === second)
+        XCTAssertTrue(slots.find(c) === third)
+        slots.remove(a)
+        XCTAssertTrue(slots.find(b) === second)
+        let unslotted = GPUIHandle.make(99)
+        XCTAssertNil(slots.occupant(unslotted))
+        slots.remove(unslotted)
+        let d = slots.insert(fourth, serial: 4)
+        XCTAssertTrue(slots.find(d) === fourth)
+    }
+
     func testAPictureWaitsForTheNextFrameBeforeItsFateIsDecided() {
         var lifetime = Lifetime()
         XCTAssertEqual(lifetime.fate(of: use(last: 10), at: 11) { XCTFail("asked too early"); return true }, .waits)
