@@ -79,5 +79,9 @@ final class ChartHoverOverlayTests: XCTestCase {
         XCTAssertEqual(box.outline, CGRect(x: 0.5, y: 0.5, width: 89, height: 42.75))
         XCTAssertNil(ChartTooltipBox(size: .zero, scale: 2))
         XCTAssertNil(ChartTooltipBox(size: CGSize(width: 90, height: 0), scale: 2))
+        XCTAssertNil(ChartTooltipBox(size: CGSize(width: 1e20, height: 10), scale: 1))
+        XCTAssertNil(ChartTooltipBox(size: CGSize(width: CGFloat.infinity, height: 10), scale: 1))
+        XCTAssertNil(ChartTooltipBox(size: CGSize(width: CGFloat.nan, height: 10), scale: 1))
+        XCTAssertNil(ChartTooltipBox(size: CGSize(width: 10, height: 10), scale: .infinity))
     }
 }
