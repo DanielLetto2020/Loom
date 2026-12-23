@@ -24,11 +24,11 @@ public enum LoomPresentationHostPlan {
         cornerRadius > 0
     }
 
-    public static func shouldReleaseOverlay(usesOverlay: Bool, hasDropAnimation: Bool) -> Bool {
-        !usesOverlay && !hasDropAnimation
+    public static func shouldReleaseOverlay(usesOverlay: Bool, hasDropAnimation: @autoclosure () -> Bool) -> Bool {
+        !usesOverlay && !hasDropAnimation()
     }
 
-    public static func shouldFadeStandIn(now: Double, until: Double, hasVisiblePixels: Bool) -> Bool {
-        now >= until || hasVisiblePixels
+    public static func shouldFadeStandIn(now: Double, until: Double, hasVisiblePixels: @autoclosure () -> Bool) -> Bool {
+        now >= until || hasVisiblePixels()
     }
 }

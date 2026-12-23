@@ -27,7 +27,7 @@ public final class LoomPresentationHost: NSView {
     public override var wantsUpdateLayer: Bool { true }
     public override func updateLayer() {}
     public override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let owner, let element else { return nil }
+        guard !isHidden, let owner, let element, element.rendered else { return nil }
         let local = convert(point, from: superview)
         guard let inParent = LoomPresentationHostPlan.hitTestParentPoint(local: local, bounds: bounds, elementFrame: element.frame, isHidden: isHidden, rendered: element.rendered) else { return nil }
         if LoomView.foregroundHit(element, inParent) { return owner }
@@ -87,8 +87,10 @@ extension LoomFlights {
         guard let window else { return }
         let key = ObjectIdentifier(window)
         guard let overlay = overlays[key] else { return }
-        let hasDropAnimation = overlay.layer?.sublayers?.contains(where: { $0.animation(forKey: dropKey) != nil }) == true
-        guard LoomPresentationHostPlan.shouldReleaseOverlay(usesOverlay: registry.usesOverlay(of: window), hasDropAnimation: hasDropAnimation) else { return }
+        guard LoomPresentationHostPlan.shouldReleaseOverlay(
+            usesOverlay: registry.usesOverlay(of: window),
+            hasDropAnimation: overlay.layer?.sublayers?.contains(where: { $0.animation(forKey: dropKey) != nil }) == true
+        ) else { return }
         overlay.removeFromSuperview()
         overlays[key] = nil
     }
