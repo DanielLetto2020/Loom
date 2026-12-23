@@ -13,6 +13,9 @@ final class ThemeExportPortableTests: XCTestCase {
         XCTAssertEqual(LoomThemeArtifact.hex([1, 0, 0.5]), "#ff0080ff")
         XCTAssertEqual(LoomThemeArtifact.hex([0.2, 0.4, 0.6, 0.5]), "#33669980")
         XCTAssertNil(LoomThemeArtifact.hex([1, 0]))
+        XCTAssertEqual(LoomThemeArtifact.hex([-0.1, 1.2, 0.5, 2]), "#00ff80ff")
+        XCTAssertNil(LoomThemeArtifact.hex([.nan, 0, 0]))
+        XCTAssertNil(LoomThemeArtifact.hex([.infinity, 0, 0]))
         let payload = LoomThemeArtifact.exported(colors: ["accent": "#33669980", "text": "#FF0080"],
             fontSizes: ["body": (13.5, "medium")], isDark: true)
         let data = try JSONSerialization.data(withJSONObject: payload)
@@ -31,7 +34,7 @@ final class ThemeExportPortableTests: XCTestCase {
         XCTAssertNil(LoomThemeArtifact.decode(["fonts": [:]]))
         XCTAssertNil(LoomThemeArtifact.decode(["colors": ["bad": 1]]))
         let decoded = try XCTUnwrap(LoomThemeArtifact.decode([
-            "colors": ["valid": "#00112200", "missingHash": "001122", "badDigit": "#xx0022", "short": "#123"],
+            "colors": ["valid": "#00112200", "missingHash": "001122", "badDigit": "#xx0022", "short": "#123", "plus6": "#+fffff", "plus8": "#+fffffff"],
             "fonts": ["good": [14, "regular"], "wrongWeight": [14, 2], "wrongSize": ["14", "regular"], "wrongCount": [13]],
         ]))
         XCTAssertEqual(decoded.colors.count, 1)

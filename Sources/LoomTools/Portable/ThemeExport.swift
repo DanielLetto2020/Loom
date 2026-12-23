@@ -10,7 +10,10 @@ enum LoomThemeArtifact {
     static func hex(_ p: [CGFloat]) -> String? {
         guard p.count >= 3 else { return nil }
         let a = p.count > 3 ? p[3] : 1
-        return String(format: "#%02x%02x%02x%02x", Int(round(p[0] * 255)), Int(round(p[1] * 255)), Int(round(p[2] * 255)), Int(round(a * 255)))
+        let channels = [p[0], p[1], p[2], a]
+        guard channels.allSatisfy(\.isFinite) else { return nil }
+        func byte(_ value: CGFloat) -> Int { Int(round(min(1, max(0, value)) * 255)) }
+        return String(format: "#%02x%02x%02x%02x", byte(channels[0]), byte(channels[1]), byte(channels[2]), byte(channels[3]))
     }
 
     static func exported(colors: [String: String], fontSizes: [String: (CGFloat, String)], isDark: Bool) -> [String: Any] {
@@ -23,7 +26,10 @@ enum LoomThemeArtifact {
         guard let colors = exported["colors"] as? [String: String] else { return nil }
         var rgbColors: [String: (UInt32, CGFloat)] = [:]
         for (name, hex) in colors {
-            guard hex.hasPrefix("#"), hex.count == 7 || hex.count == 9, let value = UInt32(hex.dropFirst(), radix: 16) else { continue }
+            let body = hex.dropFirst()
+            guard hex.hasPrefix("#"), body.count == 6 || body.count == 8,
+                  body.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
+                  let value = UInt32(body, radix: 16) else { continue }
             let has8 = hex.count == 9
             let rgb = has8 ? value >> 8 : value
             rgbColors[name] = (rgb, has8 ? CGFloat(value & 0xff) / 255 : 1)
