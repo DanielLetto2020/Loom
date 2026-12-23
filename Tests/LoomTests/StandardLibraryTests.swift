@@ -298,7 +298,7 @@ final class StandardLibraryTests: XCTestCase {
     }
 
     func testSizesUnderAKilobyteNameBytesInTheLocale() throws {
-        for (locale, size, expected) in [("en_US", "0", "0 bytes"), ("en_US", "1", "1 byte"), ("en_US", "512", "512 bytes"), ("en_US", "512.5", "512.5 bytes"), ("ru_RU", "2", "2 байта"), ("ru_RU", "102", "102 байта"), ("ru_RU", "512", "512 байт")] {
+        for (locale, size, expected) in [("en_US", "0", "0 bytes"), ("en_US", "0.5", "0.5 bytes"), ("en_US", "0.95", "1 byte"), ("en_US", "1", "1 byte"), ("en_US", "1.05", "1 byte"), ("en_US", "1.2", "1.2 bytes"), ("en_US", "512", "512 bytes"), ("en_US", "512.5", "512.5 bytes"), ("ru_RU", "1.2", "1,2 байта"), ("ru_RU", "2", "2 байта"), ("ru_RU", "102", "102 байта"), ("ru_RU", "512", "512 байт")] {
             let text = try eval("formatFileSize(\(size))", env: FixedEnvironment(locale: locale, timeZoneSeconds: 0)).asString
             XCTAssertEqual(text?.replacingOccurrences(of: "\u{A0}", with: " "), expected, "\(locale) \(size)")
         }

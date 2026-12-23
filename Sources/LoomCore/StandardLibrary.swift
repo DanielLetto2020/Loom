@@ -915,11 +915,13 @@ enum LoomFormatters {
     static func formatFileSize(_ value: Double, locale: Locale) -> String? {
         let units: [ByteCountFormatStyle.Units] = [.bytes, .kb, .mb, .gb, .tb, .pb]
         let scaled = scaledFileSize(value)
-        let sampleCount = Int64(min(scaled.count.rounded(), 999))
+        let wholeCount = Int64(min(scaled.count.rounded(.toNearestOrEven), 999))
+        guard let number = formatNumber(NSNumber(value: scaled.count), locale: locale, currencyCode: nil, maxFractionDigits: 1) else { return nil }
+        let wholeNumber = scaled.exponent == 0 ? formatNumber(NSNumber(value: wholeCount), locale: locale, currencyCode: nil, maxFractionDigits: 0) : nil
+        let sampleCount = (scaled.exponent == 0 && wholeNumber != nil && number != wholeNumber) ? Int64(2) : wholeCount
         let style = ByteCountFormatStyle(style: .decimal, allowedUnits: units[scaled.exponent], spellsOutZero: false, includesActualByteCount: false, locale: locale)
         let sample = style.format(sampleCount * fileSizePowers[scaled.exponent])
         guard let sampleNumber = formatNumber(NSNumber(value: sampleCount), locale: locale, currencyCode: nil, maxFractionDigits: 1),
-              let number = formatNumber(NSNumber(value: scaled.count), locale: locale, currencyCode: nil, maxFractionDigits: 1),
               let range = sample.range(of: sampleNumber) else { return nil }
         return sample.replacingCharacters(in: range, with: number)
     }
