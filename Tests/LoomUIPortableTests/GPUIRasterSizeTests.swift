@@ -45,4 +45,15 @@ final class GPUIRasterSizeTests: XCTestCase {
         }
         XCTAssertNil(GPUIRasterSize(readback: CGSize(width: 10, height: 10), scale: .infinity))
     }
+
+    func testHugeReadbackAreaAndNonPositiveDimensionsStayValid() throws {
+        let huge = try XCTUnwrap(GPUIRasterSize(readback: CGSize(width: 1e200, height: 1e200)))
+        XCTAssertEqual(huge.width, 5792)
+        XCTAssertEqual(huge.height, 5792)
+        XCTAssertGreaterThan(huge.fit, 0)
+        let negative = GPUIRasterSize(width: -10, height: -10)
+        XCTAssertEqual(negative.width, 1)
+        XCTAssertEqual(negative.height, 1)
+        XCTAssertEqual(negative.fit, 1)
+    }
 }

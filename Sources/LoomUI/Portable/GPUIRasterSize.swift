@@ -9,7 +9,7 @@ struct GPUIRasterSize {
     let fit: CGFloat
 
     init(width: Int, height: Int) {
-        let pixels = CGSize(width: width, height: height)
+        let pixels = CGSize(width: max(1, width), height: max(1, height))
         fit = Self.scaleToFit(pixels)
         self.width = max(1, Int(pixels.width * fit))
         self.height = max(1, Int(pixels.height * fit))
@@ -26,7 +26,10 @@ struct GPUIRasterSize {
     }
 
     private static func scaleToFit(_ pixels: CGSize) -> CGFloat {
-        min(1, CGFloat(maximumSide) / max(pixels.width, pixels.height),
-            (CGFloat(maximumPixels) / (pixels.width * pixels.height)).squareRoot())
+        let area = pixels.width * pixels.height
+        let areaFit = area.isFinite
+            ? (CGFloat(maximumPixels) / area).squareRoot()
+            : (CGFloat(maximumPixels).squareRoot() / pixels.width.squareRoot()) / pixels.height.squareRoot()
+        return min(1, CGFloat(maximumSide) / max(pixels.width, pixels.height), areaFit)
     }
 }
