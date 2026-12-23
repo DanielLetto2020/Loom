@@ -41,5 +41,10 @@ final class PixelStepTrackTests: XCTestCase {
         XCTAssertEqual(asked, 0)
         XCTAssertNil(LoomPixelStepTrack(from: 0, to: 4097, scale: 1, controls: controls()))
         XCTAssertNotNil(LoomPixelStepTrack(from: 0, to: 4096, scale: 1, controls: controls()))
+        XCTAssertNil(LoomPixelStepTrack(from: 0, to: 1e20, scale: 1, controls: controls()))
+        XCTAssertNil(LoomPixelStepTrack(from: 0, to: .infinity, scale: 1, controls: controls()))
+        XCTAssertNil(LoomPixelStepTrack(from: .nan, to: 1, scale: 1, controls: controls()))
+        XCTAssertNil(LoomPixelStepTrack(from: 0, to: 1, scale: .infinity, controls: controls()))
+        XCTAssertNil(LoomPixelStepTrack(from: 0, to: 1, scale: .nan, controls: controls()))
     }
 }
