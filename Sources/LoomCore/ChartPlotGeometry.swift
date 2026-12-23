@@ -96,7 +96,9 @@ public final class ChartPlotLayout<Builder: ChartPathBuilder> {
         let hi = xStart + input.range.upperBound * span
         let xScale = size.width / max(1e-9, hi - lo)
         let window = ChartMath.visibleIndexWindow(x: data.x, range: input.range, leadingInterval: leading)
-        let columns = max(1, Int(ceil(size.width * input.scale)))
+        let rawColumns = size.width * input.scale
+        let columns = rawColumns.isFinite ? max(1, Int(ceil(rawColumns))) : 1
+        func weight(at index: Int) -> Double { index < input.weights.count ? input.weights[index] : 1 }
 
         func mapX(_ x: Double) -> CGFloat { (x - lo) * xScale }
         func mapY(_ y: Double, _ range: ClosedRange<Double>) -> CGFloat {
@@ -108,11 +110,11 @@ public final class ChartPlotLayout<Builder: ChartPathBuilder> {
             let step = input.type == .step
             let stroke = input.preview || window.count > min(columns, Self.maximumOutlinedSamples)
             let sharedColumns = data.series.count > 1 && window.count > columns
-                && input.weights.lazy.filter { $0 > 0.005 }.dropFirst().first != nil
+                && data.series.indices.lazy.filter { weight(at: $0) > 0.005 }.dropFirst().first != nil
             if sharedColumns {
                 ChartMath.pixelColumnRuns(x: data.x, window: window, lowerX: lo, upperX: hi, columns: columns, into: &columnRuns)
             }
-            for (index, series) in data.series.enumerated() where input.weights[index] > 0.005 {
+            for (index, series) in data.series.enumerated() where weight(at: index) > 0.005 {
                 let range = index == 1 ? input.right ?? input.left : input.left
                 if sharedColumns, !columnRuns.isEmpty, series.values.count >= window.upperBound {
                     ChartMath.pixelColumnSamples(y: series.values, runs: columnRuns, into: &sampleIndices)
@@ -144,7 +146,7 @@ public final class ChartPlotLayout<Builder: ChartPathBuilder> {
             let (xs, bands) = ChartMath.decimateStacked(x: data.x, series: data.series, weights: input.weights, window: window, maxBuckets: columns, normalized: normalized)
             let range = normalized ? 0.0...100.0 : input.left
             if xs.count >= 2 {
-                for index in bands.indices where input.weights[index] > 0.005 {
+                for index in bands.indices where weight(at: index) > 0.005 {
                     points.removeAll(keepingCapacity: true)
                     for col in xs.indices {
                         points.append(CGPoint(x: mapX(xs[col]), y: mapY(bands[index][col], range)))
@@ -182,8 +184,9 @@ public final class ChartPlotLayout<Builder: ChartPathBuilder> {
         }
         var paths = plot.paths
         guard let index = input.hoveredIndex, data.x.indices.contains(index), let position = Self.barPosition(holding: data.x[index], at: index, in: plot.positions) else { return paths }
+        func weight(at index: Int) -> Double { index < input.weights.count ? input.weights[index] : 1 }
         addBarRects(input, x: position.x, width: position.width, active: plot.active, mapX: mapX, mapY: mapY,
-                    value: { max(0, data.series[$0].values[position.index]) * input.weights[$0] }) { slot, _, rect in
+                    value: { max(0, data.series[$0].values[position.index]) * weight(at: $0) }) { slot, _, rect in
             paths[slot].highlight = Builder.rectangle(rect)
         }
         return paths
@@ -195,7 +198,7 @@ public final class ChartPlotLayout<Builder: ChartPathBuilder> {
     ) -> BarPlot {
         let data = input.data
         let buckets = ChartMath.decimateBars(x: data.x, series: data.series, weights: input.weights, window: window, maxBuckets: key.columns, stepInterval: data.stepInterval)
-        let active = data.series.indices.filter { input.weights[$0] > 0.005 }
+        let active = data.series.indices.filter { ($0 < input.weights.count ? input.weights[$0] : 1) > 0.005 }
         while bars.count < data.series.count { bars.append([]) }
         for index in active { bars[index].removeAll(keepingCapacity: true) }
         for bucket in buckets {

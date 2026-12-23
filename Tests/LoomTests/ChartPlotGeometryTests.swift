@@ -86,4 +86,18 @@ final class ChartPlotGeometryTests: XCTestCase {
         XCTAssertEqual(band.path, .line([CGPoint(x: 0, y: 0), CGPoint(x: 30, y: 0), CGPoint(x: 60, y: 0),
                                          CGPoint(x: 60, y: 100), CGPoint(x: 30, y: 100), CGPoint(x: 0, y: 100)], closed: true))
     }
+
+    func testShortWeightsDefaultMissingSeriesToOne() {
+        let s1 = ChartSeries(id: "a", name: "A", color: nil, darkColor: nil, values: [2, 6, 4])
+        let s2 = ChartSeries(id: "b", name: "B", color: nil, darkColor: nil, values: [1, 3, 2])
+        let data = ChartData(x: [1, 2, 3], series: [s1, s2])
+        let layout = ChartPlotLayout<Paths>()
+        for type in [ChartType.line, .stackedArea, .percent, .bars, .stackedBars] {
+            let plotInput = ChartPlotInput(
+                data: data, type: type, size: CGSize(width: 60, height: 100), scale: 1,
+                range: 0...1, left: 0...10, right: nil, weights: [1], hoveredIndex: 1
+            )
+            XCTAssertEqual(layout.makePaths(plotInput).map(\.seriesIndex), [0, 1])
+        }
+    }
 }
