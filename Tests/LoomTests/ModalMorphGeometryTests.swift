@@ -59,6 +59,10 @@ final class ModalMorphGeometryTests: XCTestCase {
         XCTAssertFalse(LoomModalMorphGeometry.isMostlyBlank(pixels: pixels, width: side, height: side, bytesPerRow: stride))
 
         XCTAssertFalse(LoomModalMorphGeometry.isMostlyBlank(pixels: Data(repeating: 0, count: 16), width: side, height: side, bytesPerRow: stride))
+
+        let padded = Data(repeating: 255, count: 16) + Data(repeating: 0, count: side * stride)
+        let sliced = padded.dropFirst(16)
+        XCTAssertTrue(LoomModalMorphGeometry.isMostlyBlank(pixels: sliced, width: side, height: side, bytesPerRow: stride))
     }
 
     func testControlShapePrefersOverrideProviderAndLargestCoveredChild() {

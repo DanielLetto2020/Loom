@@ -27,8 +27,9 @@ public enum LoomModalMorphGeometry {
         guard width > 0, height > 0, bytesPerRow >= width * 4 else { return false }
         let needed = (height - 1) * bytesPerRow + width * 4
         guard pixels.count >= needed else { return false }
+        let base = pixels.startIndex
         for row in 0..<height {
-            let start = row * bytesPerRow
+            let start = base + row * bytesPerRow
             for col in 0..<width where pixels[start + col * 4 + 3] >= alphaThreshold {
                 return false
             }
