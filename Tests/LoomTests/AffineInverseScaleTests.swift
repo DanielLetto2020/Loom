@@ -34,4 +34,20 @@ final class AffineInverseScaleTests: XCTestCase {
         let singular = LoomTransform(a: 2, b: 4, c: 1, d: 2, tx: 5, ty: 6)
         XCTAssertEqual(singular.inverted(), singular)
     }
+
+    func testInfiniteRectStaysInfiniteUnderAffineTransforms() {
+        let transforms = [
+            CGAffineTransform(translationX: 12, y: -8),
+            CGAffineTransform(scaleX: 2, y: 2),
+            CGAffineTransform(scaleX: 4, y: 4),
+            CGAffineTransform(scaleX: 0, y: 0),
+            CGAffineTransform(rotationAngle: .pi / 4),
+        ]
+        for transform in transforms {
+            let transformed = CGRect.infinite.applying(transform)
+            XCTAssertTrue(transformed.isInfinite)
+            XCTAssertEqual(transformed, .infinite)
+        }
+        XCTAssertTrue(CGRect.infinite.applying(CGAffineTransform(scaleX: 4, y: 4)).applying(CGAffineTransform(scaleX: 0.25, y: 0.25)).isInfinite)
+    }
 }

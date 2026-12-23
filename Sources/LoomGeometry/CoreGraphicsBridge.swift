@@ -91,7 +91,7 @@ public extension CGSize {
 
 public extension CGRect {
     @inlinable func applying(_ t: LoomTransform) -> CGRect {
-        if t.isIdentity || isNull { return self }
+        if t.isIdentity || isNull || isInfinite { return self }
         let rect = LoomRect(x: origin.x, y: origin.y, width: size.width, height: size.height).applying(t)
         return CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
     }
