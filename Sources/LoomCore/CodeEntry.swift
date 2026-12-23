@@ -38,8 +38,9 @@ public struct LoomCodeEntry: Equatable {
     }
 
     public mutating func resize(to count: Int) {
-        digits = Array(digits.prefix(count)) + Array(repeating: nil, count: max(0, count - digits.count))
-        if let index = focused, index >= count { focused = count - 1 }
+        let target = max(0, count)
+        digits = Array(digits.prefix(target)) + Array(repeating: nil, count: max(0, target - digits.count))
+        if let index = focused, index >= target { focused = target > 0 ? target - 1 : nil }
     }
 
     public mutating func set(_ digit: Int?, at index: Int) -> Bool {

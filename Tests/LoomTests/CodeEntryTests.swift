@@ -46,6 +46,14 @@ final class CodeEntryTests: XCTestCase {
         code.resize(to: 6)
         XCTAssertEqual(code.digits, [1, 2, 3, nil, nil, nil])
         XCTAssertEqual(code.focused, 2)
+        code.resize(to: 0)
+        XCTAssertEqual(code.digits, [])
+        XCTAssertNil(code.focused)
+        code.resize(to: 4)
+        code.focused = 2
+        code.resize(to: -1)
+        XCTAssertEqual(code.digits, [])
+        XCTAssertNil(code.focused)
     }
 
     func testOnlyARealChangeIsReported() {
