@@ -67,4 +67,22 @@ final class KeyframeGeometryMathTests: XCTestCase {
         XCTAssertEqual(aroundPivot.m41, -10, accuracy: 1e-9)
         XCTAssertEqual(aroundPivot.m42, -20, accuracy: 1e-9)
     }
+
+    func testConjugatedMatrixHandlesShearPerspectiveAndNegativeScale() {
+        let matrix = LoomPlanarMatrix(
+            m11: 1.5, m12: 0.25, m14: 0.002,
+            m21: -0.5, m22: 2.0, m24: -0.004,
+            m41: 8.0, m42: -12.0, m44: 1.25
+        )
+        let result = LoomKeyframeGeometryMath.conjugated(matrix, pivot: CGPoint(x: 10, y: -5), scaleX: -2, scaleY: 4)
+        XCTAssertEqual(result.m11, 1.49, accuracy: 1e-9)
+        XCTAssertEqual(result.m12, -0.495, accuracy: 1e-9)
+        XCTAssertEqual(result.m14, -0.001, accuracy: 1e-9)
+        XCTAssertEqual(result.m21, 0.24, accuracy: 1e-9)
+        XCTAssertEqual(result.m22, 2.005, accuracy: 1e-9)
+        XCTAssertEqual(result.m24, -0.001, accuracy: 1e-9)
+        XCTAssertEqual(result.m41, -17.2, accuracy: 1e-9)
+        XCTAssertEqual(result.m42, -39.275, accuracy: 1e-9)
+        XCTAssertEqual(result.m44, 1.255, accuracy: 1e-9)
+    }
 }
