@@ -98,9 +98,12 @@ public enum LoomWallpaperGradient {
                 }
                 let p = line + x * 4
                 if distanceSum == 0 { distanceSum = 1 }
-                bytes[p] = UInt8(min(b / distanceSum * 255.0, 255))
-                bytes[p + 1] = UInt8(min(g / distanceSum * 255.0, 255))
-                bytes[p + 2] = UInt8(min(r / distanceSum * 255.0, 255))
+                @inline(__always) func channel(_ v: Float) -> UInt8 {
+                    v.isFinite ? UInt8(max(0, min(255, v))) : 0
+                }
+                bytes[p] = channel(b / distanceSum * 255.0)
+                bytes[p + 1] = channel(g / distanceSum * 255.0)
+                bytes[p + 2] = channel(r / distanceSum * 255.0)
                 bytes[p + 3] = 0xff
                 x += 1
             }
@@ -126,7 +129,8 @@ public enum LoomWallpaperGradient {
     }
 
     public static func morphSteps(duration: Double) -> [CGFloat] {
-        let maxFrame = Int(duration * 30)
+        guard duration.isFinite, duration > 0 else { return [] }
+        let maxFrame = Int(min(duration, 600) * 30)
         guard maxFrame > 1 else { return [] }
         return (0 ..< maxFrame).map { frameIndex in
             let t = curve(CGFloat(frameIndex) / CGFloat(maxFrame - 1))
@@ -144,6 +148,9 @@ public enum LoomWallpaperGradient {
 
 public enum LoomWallpaperLayout {
     public static func points(size: CGSize, rotation: CGFloat) -> (CGPoint, CGPoint) {
+        guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite, rotation.isFinite else {
+            return (CGPoint(x: 0.5, y: 0.0), CGPoint(x: 0.5, y: 1.0))
+        }
         let angle = rotation * .pi / 180
         let x = size.width * sin(angle) / size.height
         let y = cos(angle)

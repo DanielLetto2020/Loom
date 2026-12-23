@@ -104,4 +104,18 @@ final class WallpaperGradientPixelsTests: XCTestCase {
         XCTAssertEqual(LoomWallpaperLayout.tileRects(bounds: CGSize(width: 10_000, height: 600), image: CGSize(width: 1, height: 600), tiled: true).count, 256)
         XCTAssertEqual(LoomWallpaperLayout.tileRects(bounds: CGSize(width: 100, height: 100), image: .zero, tiled: true), [])
     }
+
+    func testClampsOutOfRangeChannelsAndRejectsNonFiniteInputs() {
+        let pixels = LoomWallpaperGradient.pixels(
+            width: 1, height: 1, rowBytes: 4,
+            colors: [[-0.2, .nan, 1.5]],
+            positions: [CGPoint(x: 0.5, y: 0.5)]
+        )
+        XCTAssertEqual(pixels, [255, 0, 0, 255])
+        XCTAssertEqual(LoomWallpaperGradient.morphSteps(duration: .nan), [])
+        XCTAssertEqual(LoomWallpaperGradient.morphSteps(duration: .infinity), [])
+        XCTAssertEqual(LoomWallpaperGradient.morphSteps(duration: -1), [])
+        let (start, end) = LoomWallpaperLayout.points(size: CGSize(width: 100, height: 0), rotation: 90)
+        XCTAssertTrue(start.x.isFinite && start.y.isFinite && end.x.isFinite && end.y.isFinite)
+    }
 }
