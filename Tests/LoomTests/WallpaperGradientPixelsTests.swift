@@ -112,10 +112,17 @@ final class WallpaperGradientPixelsTests: XCTestCase {
             positions: [CGPoint(x: 0.5, y: 0.5)]
         )
         XCTAssertEqual(pixels, [255, 0, 0, 255])
+        let overflowPixels = LoomWallpaperGradient.pixels(
+            width: 1, height: 1, rowBytes: 4,
+            colors: [[-.infinity, .nan, .infinity]],
+            positions: [CGPoint(x: 0.5, y: 0.5)]
+        )
+        XCTAssertEqual(overflowPixels, [255, 0, 0, 255])
         XCTAssertEqual(LoomWallpaperGradient.morphSteps(duration: .nan), [])
         XCTAssertEqual(LoomWallpaperGradient.morphSteps(duration: .infinity), [])
         XCTAssertEqual(LoomWallpaperGradient.morphSteps(duration: -1), [])
         let (start, end) = LoomWallpaperLayout.points(size: CGSize(width: 100, height: 0), rotation: 90)
-        XCTAssertTrue(start.x.isFinite && start.y.isFinite && end.x.isFinite && end.y.isFinite)
+        XCTAssertEqual(start, CGPoint(x: 0.5, y: 1.0))
+        XCTAssertEqual(end, CGPoint(x: 0.5, y: 0.0))
     }
 }

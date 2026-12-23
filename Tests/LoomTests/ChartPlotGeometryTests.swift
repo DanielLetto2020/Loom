@@ -99,5 +99,26 @@ final class ChartPlotGeometryTests: XCTestCase {
             )
             XCTAssertEqual(layout.makePaths(plotInput).map(\.seriesIndex), [0, 1])
         }
+        let stacked = layout.makePaths(ChartPlotInput(
+            data: data, type: .stackedBars, size: CGSize(width: 60, height: 100), scale: 1,
+            range: 0...1, left: 0...10, right: nil, weights: [1], hoveredIndex: 1
+        ))
+        XCTAssertEqual(stacked.map(\.highlight), [
+            .rects([CGRect(x: 20, y: 40, width: 20.35, height: 60)]),
+            .rects([CGRect(x: 20, y: 10, width: 20.35, height: 30)])
+        ])
+    }
+
+    func testNonFiniteAndHugeColumnsDoNotTrap() {
+        let s = ChartSeries(id: "a", name: "A", color: nil, darkColor: nil, values: [2, 6, 4])
+        let data = ChartData(x: [1, 2, 3], series: [s])
+        let layout = ChartPlotLayout<Paths>()
+        for (width, scale) in [(60.0, CGFloat.nan), (CGFloat.infinity, 1.0), (1e20, 1.0)] {
+            let plotInput = ChartPlotInput(
+                data: data, type: .line, size: CGSize(width: width, height: 100), scale: scale,
+                range: 0...1, left: 0...10, right: nil, weights: [1]
+            )
+            XCTAssertEqual(layout.makePaths(plotInput).count, 1)
+        }
     }
 }

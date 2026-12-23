@@ -99,7 +99,7 @@ public enum LoomWallpaperGradient {
                 let p = line + x * 4
                 if distanceSum == 0 { distanceSum = 1 }
                 @inline(__always) func channel(_ v: Float) -> UInt8 {
-                    v.isFinite ? UInt8(max(0, min(255, v))) : 0
+                    v.isNaN ? 0 : UInt8(max(0, min(255, v)))
                 }
                 bytes[p] = channel(b / distanceSum * 255.0)
                 bytes[p + 1] = channel(g / distanceSum * 255.0)
@@ -149,7 +149,7 @@ public enum LoomWallpaperGradient {
 public enum LoomWallpaperLayout {
     public static func points(size: CGSize, rotation: CGFloat) -> (CGPoint, CGPoint) {
         guard size.width > 0, size.height > 0, size.width.isFinite, size.height.isFinite, rotation.isFinite else {
-            return (CGPoint(x: 0.5, y: 0.0), CGPoint(x: 0.5, y: 1.0))
+            return (CGPoint(x: 0.5, y: 1.0), CGPoint(x: 0.5, y: 0.0))
         }
         let angle = rotation * .pi / 180
         let x = size.width * sin(angle) / size.height
