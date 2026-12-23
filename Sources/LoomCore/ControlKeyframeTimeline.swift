@@ -1,5 +1,3 @@
-import Foundation
-
 public struct LoomControlKeyframeStep: Equatable {
     public var values: [String: Double]?
     public var events: [LoomKeyframeEvent]
@@ -33,9 +31,16 @@ public struct LoomControlKeyframeTimeline {
     }
 
     private static func curve(_ timing: LoomTiming) -> LoomTimingCurve? {
-        if case .named("linear") = timing { return nil }
-        if case .bezier(0, 0, 1, 1) = timing { return nil }
-        return LoomTimingCurve(timing)
+        switch timing {
+        case .named("linear"), .bezier(0, 0, 1, 1):
+            return nil
+        case .named("easeIn"), .named("easeOut"), .named("easeInOut"), .named("default"):
+            return LoomTimingCurve(timing)
+        case .named:
+            return LoomTimingCurve(.named("default"))
+        case .bezier:
+            return LoomTimingCurve(timing)
+        }
     }
 
     public func values(at u: Double) -> [String: Double] {
