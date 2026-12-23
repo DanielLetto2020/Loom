@@ -320,10 +320,10 @@ impl Painter<'_, '_> {
             .map(|layer| (layer.content.clone(), layer.mask.clone()));
         let masked = item.op == 66;
         let wide = if masked { 2 * sw + 2 * GUTTER } else { sw };
+        let stable = cached.is_none() && self.immediate == 0 && self.cache.lookup_layer_stable();
         let slot = match cached {
             Some(_) => None,
-            None if self.immediate > 0 || self.cache.lookup_layer_stable() => None,
-            // Children that change every frame share a scratch page.
+            None if self.immediate > 0 || stable => None,
             None => self.cache.slot(self.renderer, self.level, wide, sh)?,
         };
         let damage_start = self.cache.gradient_damage().len();
@@ -360,7 +360,7 @@ impl Painter<'_, '_> {
                 let texture = self.cache.pages[page].texture.clone();
                 (texture.clone(), masked.then_some(texture))
         } else {
-            let owned_key = (self.immediate == 0).then(|| self.cache.lookup_key.clone());
+            let owned_key = stable.then(|| self.cache.lookup_key.clone());
             let area = source.dilate(Px(g));
             let content = self.raster(children, area, m)?;
             let mask = if masked {

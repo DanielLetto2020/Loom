@@ -1605,11 +1605,78 @@ fn large_groups_keep_spares_for_recurring_sizes() {
         check(&pixels, 64, 32, height - 1, [255, 0, 0, 128]);
         check(&pixels, 64, 32, height, [0; 4]);
         let expected = match step {
-            0 => 0,
-            1..=4 => bytes(2050 + (step - 1) % 3),
-            _ => bytes(2050) + bytes(2051) + bytes(2052) - bytes(height),
+            0..=3 => bytes(height),
+            4 => bytes(2050) + bytes(2051),
+            _ => bytes(2050) + bytes(2051) + bytes(2052),
         };
-        assert_eq!(s.cache.target_bytes().1, expected);
+        assert_eq!(s.cache.layer_count(), 0);
+        assert_eq!(s.cache.target_bytes(), (0, expected));
+    }
+}
+
+#[test]
+fn morphing_large_group_drops_previous_sizes_after_one_frame() {
+    let mut s = surface(64, 2100);
+    let bytes = |h: usize| (64 + 4) * (h + 4) * 4;
+    for step in 0..5 {
+        let height = 2050 + step;
+        let mut list = List::new();
+        list.push(9, &[F(0.5)]);
+        list.quad([0., 0., 64., height as f32], RED);
+        list.quad([step as f32, 0., 8., 8.], BLUE);
+        list.push(10, &[]);
+        let frame = list.finish();
+        let pixels = s.read(&frame).unwrap();
+        assert!(pixels == surface(64, 2100).read(&frame).unwrap());
+        assert_eq!(s.cache.layer_count(), 0);
+        assert_eq!(s.cache.target_bytes(), (0, bytes(height)));
+    }
+}
+
+#[test]
+fn unstable_large_group_reuses_single_target_without_caching() {
+    let mut s = surface(64, 2100);
+    let bytes = (64 + 4) * (2050 + 4) * 4;
+    for step in 0..5 {
+        let mut list = List::new();
+        list.push(9, &[F(0.5)]);
+        list.quad([0., 0., 64., 2050.], RED);
+        list.quad([step as f32, 0., 8., 8.], BLUE);
+        list.push(10, &[]);
+        let frame = list.finish();
+        let pixels = s.read(&frame).unwrap();
+        assert!(pixels == surface(64, 2100).read(&frame).unwrap());
+        assert_eq!(s.cache.layer_count(), 0);
+        assert_eq!(s.cache.target_bytes(), (0, bytes));
+    }
+}
+
+#[test]
+fn static_large_group_promotes_on_second_frame_without_extra_allocation() {
+    let frame = |step: usize| {
+        let mut list = List::new();
+        list.push(9, &[F(0.5)]);
+        list.quad([0., 0., 64., 2050.], RED);
+        list.quad([0., 0., 8., 8.], BLUE);
+        list.push(10, &[]);
+        list.quad([0., 2060. + step as f32, 4., 4.], BLUE);
+        list.finish()
+    };
+    let bytes = (64 + 4) * (2050 + 4) * 4;
+    let mut s = surface(64, 2100);
+    let _ = s.read(&frame(0)).unwrap();
+    assert_eq!(s.cache.layer_count(), 0);
+    assert_eq!(s.cache.target_bytes(), (0, bytes));
+    let _ = s.read(&frame(1)).unwrap();
+    assert_eq!(s.cache.layer_count(), 1);
+    assert_eq!(s.cache.target_bytes(), (bytes, 0));
+    let rasters_after_cache = s.cache.rasters;
+    for step in 2..5 {
+        let f = frame(step);
+        let pixels = s.read(&f).unwrap();
+        assert!(pixels == surface(64, 2100).read(&f).unwrap());
+        assert_eq!(s.cache.rasters, rasters_after_cache);
+        assert_eq!(s.cache.target_bytes(), (bytes, 0));
     }
 }
 

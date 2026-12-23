@@ -100,7 +100,7 @@ pub(in crate::v2) struct Cache {
     layers: Map<Vec<u8>, Layer>,
     layer_bytes: usize,
     pool: Map<(u32, u32), Vec<(GpuTexture, u64)>>,
-    large_sizes: Map<(u32, u32), (u64, u64)>,
+    seen_sizes: Map<(u32, u32), (u64, u64)>,
     pool_bytes: usize,
     skipped_paints: u64,
     scratch_needed: u32,
@@ -143,6 +143,10 @@ const LOOKUP_KEY_CAPACITY_LIMIT: usize = 64 * 1024;
 
 fn texture_bytes((w, h): (u32, u32)) -> usize {
     w as usize * h as usize * 4
+}
+
+fn is_scratch_page(size: (u32, u32)) -> bool {
+    size.0 == PAGE && size.1 == crate::budget::scratch_page_height(size.1)
 }
 
 impl Cache {
@@ -285,7 +289,7 @@ impl Cache {
         let frame = self.frame;
         self.fresh.retain(|_, (_, last)| *last == frame);
         self.layer_seen.retain(|_, (_, last)| *last == frame);
-        self.large_sizes
+        self.seen_sizes
             .retain(|_, (_, last)| frame.saturating_sub(*last) <= POOL_IDLE_FRAMES + 1);
         let mut scratch_needed = 0u32;
         for mut page in std::mem::take(&mut self.pages) {
@@ -325,8 +329,9 @@ impl Cache {
         self.pool.retain(|size, textures| {
             let bytes = texture_bytes(*size);
             let before = textures.len();
-            let once = self.large_sizes.get(size).is_some_and(|(first, last)| first == last);
-            let idle = if once { 0 } else { max_idle };
+            let recurring = is_scratch_page(*size)
+                || self.seen_sizes.get(size).is_some_and(|(first, last)| first < last);
+            let idle = if recurring { max_idle } else { 0 };
             textures.retain(|(_, returned)| frame.saturating_sub(*returned) <= idle);
             freed += (before - textures.len()) * bytes;
             !textures.is_empty()
@@ -358,8 +363,8 @@ impl Cache {
     }
 
     pub(super) fn take(&mut self, size: (u32, u32)) -> Option<GpuTexture> {
-        if size.0.max(size.1) > PAGE {
-            self.large_sizes.entry(size).or_insert((self.frame, self.frame)).1 = self.frame;
+        if !is_scratch_page(size) {
+            self.seen_sizes.entry(size).or_insert((self.frame, self.frame)).1 = self.frame;
         }
         let (texture, _) = self.pool.get_mut(&size)?.pop()?;
         self.pool_bytes -= texture_bytes(size);
