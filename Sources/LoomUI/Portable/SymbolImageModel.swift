@@ -19,8 +19,8 @@ struct LoomSymbolStyle: Hashable {
         return LoomSymbolStyle(value)
     }
 
-    static func fallback(from value: Value, isSymbol: Bool, available: Bool) -> String? {
-        guard let style = style(from: value, isSymbol: isSymbol), let fallback = style.fallback, !available else { return nil }
+    static func fallback(from value: Value, isSymbol: Bool, available: () -> Bool) -> String? {
+        guard let style = style(from: value, isSymbol: isSymbol), let fallback = style.fallback, !available() else { return nil }
         return fallback
     }
 

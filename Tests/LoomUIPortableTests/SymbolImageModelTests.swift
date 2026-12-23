@@ -27,10 +27,25 @@ final class SymbolImageModelTests: XCTestCase {
 
     func testStyleAndFallbackFiltering() {
         let value: Value = .record(["size": .double(16), "fallback": .string("fallback.icon")])
+        var availabilityChecks = 0
         XCTAssertNil(LoomSymbolStyle.style(from: value, isSymbol: false))
         XCTAssertEqual(LoomSymbolStyle.style(from: value, isSymbol: true)?.size, 16)
-        XCTAssertEqual(LoomSymbolStyle.fallback(from: value, isSymbol: true, available: false), "fallback.icon")
-        XCTAssertNil(LoomSymbolStyle.fallback(from: value, isSymbol: true, available: true))
+        XCTAssertNil(LoomSymbolStyle.fallback(from: value, isSymbol: false, available: {
+            availabilityChecks += 1
+            return false
+        }))
+        XCTAssertEqual(availabilityChecks, 0)
+        XCTAssertNil(LoomSymbolStyle.fallback(from: .record(["size": .double(16)]), isSymbol: true, available: {
+            availabilityChecks += 1
+            return false
+        }))
+        XCTAssertEqual(availabilityChecks, 0)
+        XCTAssertEqual(LoomSymbolStyle.fallback(from: value, isSymbol: true, available: {
+            availabilityChecks += 1
+            return false
+        }), "fallback.icon")
+        XCTAssertEqual(availabilityChecks, 1)
+        XCTAssertNil(LoomSymbolStyle.fallback(from: value, isSymbol: true, available: { true }))
     }
 
     func testRasterSizeAndDrawRect() {

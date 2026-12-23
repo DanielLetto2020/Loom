@@ -7,7 +7,7 @@ extension LoomSymbolStyle {
     }
 
     static func fallback(_ e: Element, name: String) -> String? {
-        fallback(from: e.style.symbol, isSymbol: ImageLayer.isSymbolName(name), available: isAvailable(name))
+        fallback(from: e.style.symbol, isSymbol: ImageLayer.isSymbolName(name), available: { isAvailable(name) })
     }
 
     private struct SizeKey: Hashable {
@@ -36,8 +36,7 @@ extension LoomSymbolStyle {
     }
 
     static func rasterSize(_ e: Element, mode: String, scale: CGFloat) -> CGSize? {
-        guard let natural = naturalSize(e) else { return nil }
-        let hasSliceOrNine = LoomImageTransform.nine(mode) != nil || LoomImageTransform.slice(mode) != nil
-        return rasterSize(natural: natural, mode: mode, hasSliceOrNine: hasSliceOrNine, scale: scale)
+        guard !mode.isEmpty, LoomImageTransform.nine(mode) == nil, LoomImageTransform.slice(mode) == nil, scale > 0, let natural = naturalSize(e) else { return nil }
+        return rasterSize(natural: natural, mode: mode, hasSliceOrNine: false, scale: scale)
     }
 }
