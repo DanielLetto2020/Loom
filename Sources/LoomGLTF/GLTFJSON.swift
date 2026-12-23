@@ -66,7 +66,7 @@ enum J {
         #if canImport(Darwin)
         return CFGetTypeID(n) == CFBooleanGetTypeID()
         #else
-        return type(of: n) == type(of: NSNumber(value: true))
+        return String(cString: n.objCType) == "c"
         #endif
     }
 
