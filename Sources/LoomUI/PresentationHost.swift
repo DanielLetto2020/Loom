@@ -1,43 +1,8 @@
-import AppKit
+import Foundation
 import LoomCore
+import LoomCoreAnimationCA
 import LoomNavigation
 @_exported import struct LoomNavigation.LoomSwipeTracker
-
-public final class LoomPresentationHost: NSView {
-    public var followsElementFrame = false
-    private(set) var loadedForeground: CALayer?
-    weak var owner: LoomView?
-    weak var element: Element?
-
-    var foreground: CALayer {
-        if let loadedForeground { return loadedForeground }
-        let created = CALayer()
-        created.zPosition = 1
-        layer?.addSublayer(created)
-        loadedForeground = created
-        return created
-    }
-
-    public override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-    }
-
-    public required init?(coder: NSCoder) { fatalError() }
-
-    public override var isFlipped: Bool { true }
-    public override var wantsUpdateLayer: Bool { true }
-    public override func updateLayer() {}
-    public override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden, let owner, let element, element.rendered else { return nil }
-        let local = convert(point, from: superview)
-        guard let inParent = LoomPresentationHostPlan.hitTestParentPoint(local: local, bounds: bounds, elementFrame: element.frame, isHidden: isHidden, rendered: element.rendered) else { return nil }
-        if LoomView.foregroundHit(element, inParent) { return owner }
-        if let hit = owner.resolveNativeHit(super.hitTest(point), point: point, root: self, rootHit: nil), hit !== self { return hit.appKitView }
-        return nil
-    }
-    public override func isAccessibilityElement() -> Bool { false }
-}
 
 final class LoomHostedPresentation {
     weak var element: Element?
@@ -60,27 +25,13 @@ extension LoomFlights {
     static var overlays: [ObjectIdentifier: LoomPresentationHost] = [:]
     static let dropKey = LoomPresentationHostPlan.dropKey
 
-    static func contentView(of window: LoomHostWindow) -> NSView? {
-        (window as? NSWindow)?.contentView
-    }
-
     static func unclippedHost(frame: CGRect) -> LoomPresentationHost {
-        let host = LoomPresentationHost(frame: frame)
-        host.layer?.masksToBounds = false
-        return host
+        LoomPresentationHost.unclipped(frame: frame)
     }
 
     static func overlay(in window: LoomHostWindow) -> LoomPresentationHost? {
-        guard let content = contentView(of: window) else { return nil }
         let key = ObjectIdentifier(window)
-        if let existing = overlays[key], existing.superview === content {
-            if content.subviews.last !== existing { content.addSubview(existing, positioned: .above, relativeTo: nil) }
-            return existing
-        }
-        overlays[key]?.removeFromSuperview()
-        let created = unclippedHost(frame: content.bounds)
-        created.autoresizingMask = [.width, .height]
-        content.addSubview(created, positioned: .above, relativeTo: nil)
+        guard let created = LoomPresentationHost.overlay(in: window, existing: overlays[key]) else { return nil }
         overlays[key] = created
         return created
     }
@@ -91,21 +42,21 @@ extension LoomFlights {
         guard let overlay = overlays[key] else { return }
         guard LoomPresentationHostPlan.shouldReleaseOverlay(
             usesOverlay: registry.usesOverlay(of: window),
-            hasDropAnimation: overlay.layer?.sublayers?.contains(where: { $0.animation(forKey: dropKey) != nil }) == true
+            hasDropAnimation: overlay.hostLayer?.sublayers?.contains(where: { $0.animation(forKey: dropKey) != nil }) == true
         ) else { return }
         overlay.removeFromSuperview()
         overlays[key] = nil
     }
 
     static func park(_ launch: LoomFlightLaunch, in window: LoomHostWindow) -> CALayer? {
-        guard let snapshot = launch.snapshot, let overlay = overlay(in: window), let layer = overlay.layer else { return nil }
+        guard let snapshot = launch.snapshot, let overlay = overlay(in: window), let layer = overlay.hostLayer else { return nil }
         let parked = CALayer()
         parked.contents = snapshot
         parked.contentsGravity = .resize
         parked.cornerRadius = launch.cornerRadius
         parked.masksToBounds = LoomPresentationHostPlan.shouldMaskParked(cornerRadius: launch.cornerRadius)
         LoomLayerTransaction.still {
-            parked.frame = overlay.convert(LoomPresentationHostPlan.parkedFrame(snapshotFrame: launch.snapshotFrame, launchFrame: launch.frame), from: nil)
+            parked.frame = overlay.convertFromWindow(LoomPresentationHostPlan.parkedFrame(snapshotFrame: launch.snapshotFrame, launchFrame: launch.frame))
             layer.addSublayer(parked)
         }
         return parked
@@ -238,13 +189,13 @@ extension LoomView {
 
     func syncPresentationHostFrames(animation: Double, curve: LoomCurve?) {
         for presentation in renderer.presentations.values {
-            guard let element = presentation.element, let host = presentation.host, host.followsElementFrame, host.superview === self else { continue }
+            guard let element = presentation.element, let host = presentation.host, host.followsElementFrame, host.isMounted(in: self) else { continue }
             let frame = frameInRoot(element)
-            switch LoomPresentationPlan.move(from: host.frame, to: frame, animation: host.layer == nil ? 0 : animation, curve: curve) {
+            switch LoomPresentationPlan.move(from: host.frame, to: frame, animation: host.hostLayer == nil ? 0 : animation, curve: curve) {
             case .none: continue
             case .jump: host.frame = frame
             case let .animate(curve):
-                guard let layer = host.layer else { continue }
+                guard let layer = host.hostLayer else { continue }
                 LoomCurve.update(layer, properties: [.position, .bounds], curve: curve) { host.frame = frame }
             }
         }
@@ -259,62 +210,7 @@ extension LoomView {
     }
 }
 
-public final class LoomPreviewWindow {
-    private static var open: [NSWindow] = []
-
-    @discardableResult
-    public static func present(_ bytes: Data, fileName: String, dark: Bool, onEmit: ((String, [Value]) -> Void)? = nil) -> NSWindow {
-        present(bytes, fileName: fileName, context: LoomUIContext(theme: dark ? .dark : .light, localize: { $0 }), prelude: nil, onEmit: onEmit)
-    }
-
-    @discardableResult
-    public static func present(_ bytes: Data, fileName: String, context: LoomUIContext, prelude: String?, onEmit: ((String, [Value]) -> Void)? = nil) -> NSWindow {
-        let content: NSView
-        let title: String
-        do {
-            let doc = try LoomFile.load(bytes, fileName: fileName, prelude: prelude)
-            let view = LoomView(document: doc, theme: context.theme, frame: NSRect(x: 0, y: 0, width: 440, height: 720))
-            view.onEmit = { name, args in onEmit?(name, args) }
-            view.onUpdate = { [weak view] _ in
-                guard let view = view, let limit = view.runtime.exceeded else { return }
-                view.onUpdate = nil
-                DispatchQueue.main.async { [weak view] in
-                    guard let window = view?.window else { return }
-                    let label = NSTextField(wrappingLabelWithString: "\(fileName)\n\n\(limit)")
-                    label.frame = view?.frame ?? .zero
-                    label.autoresizingMask = [.width, .height]
-                    window.contentView = label
-                }
-            }
-            content = view
-            title = doc.title.isEmpty ? fileName : doc.title
-        } catch {
-            let label = NSTextField(wrappingLabelWithString: "\(fileName)\n\n\(error)")
-            label.frame = NSRect(x: 0, y: 0, width: 440, height: 200)
-            content = label
-            title = fileName
-        }
-        let window = NSWindow(contentRect: content.frame, styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-        window.title = "Loom · \(title)"
-        window.isReleasedWhenClosed = false
-        content.autoresizingMask = [.width, .height]
-        window.contentView = content
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        if let v = content as? LoomView { window.makeFirstResponder(v) }
-        open.removeAll { !$0.isVisible }
-        open.append(window)
-        return window
-    }
-}
-
-public extension LoomLayerSlot {
-    convenience init(_ control: LoomNativeControl, flipped: Bool = true) {
-        self.init(content: control.view, flipped: flipped, interactive: control.hitPolicy != .none)
-    }
-}
-
-public class LoomNativeContainer: LoomNativeMotionControl {
+public class LoomNativeContainer: LoomNativeMotionControl, LoomNativeHostProvider {
     public let control: LoomNativeControl
     private let slot: LoomLayerSlot
     private var container: LoomNativeContainerView { slot.slotView }
@@ -328,7 +224,7 @@ public class LoomNativeContainer: LoomNativeMotionControl {
         slot = LoomLayerSlot(control)
     }
 
-    public var view: NSView { container }
+    public var nativeHost: LoomHost { container }
     public var hitPolicy: LoomNativeHitPolicy { control.hitPolicy }
     public var followsAncestorOpacity: Bool { control.followsAncestorOpacity }
     public var followsAncestorMotion: Bool { control.followsAncestorMotion }
@@ -343,17 +239,17 @@ public class LoomNativeContainer: LoomNativeMotionControl {
     }
 
     public func move(to frame: CGRect, curve: LoomCurve?) {
-        guard let layer = container.layer else {
+        guard let layer = container.hostLayer else {
             container.frame = frame
             return
         }
         var targets: [(CALayer, [LoomLayerProperty])] = [(layer, [.position, .bounds, .sublayerTransform])]
-        if let inner = control.view.layer { targets.append((inner, [.position, .bounds])) }
+        if let inner = control.controlHostLayer { targets.append((inner, [.position, .bounds])) }
         LoomCurve.update(targets, curve: curve) { container.frame = frame }
     }
 
     private func round(_ style: ElementStyle, animated: Bool) {
-        guard let layer = container.layer else { return }
+        guard let layer = container.hostLayer else { return }
         let corners = LoomCornerRadii(style.corners, fallback: style.cornerRadius)
         let maxCorner = corners.map { max($0.topLeading, $0.topTrailing, $0.bottomLeading, $0.bottomTrailing) }
         let radius = LoomNativeContainerPlan.resolvedCornerRadius(maxCornerRadius: maxCorner, fallback: style.cornerRadius)
@@ -382,61 +278,9 @@ public protocol LoomEventTransparentView: AnyObject {
     var isEventLess: Bool { get }
 }
 
-public struct LoomWindowBridge {
-    public var inLiveSwiping: (NSWindow) -> Bool = { _ in false }
-    public var navigationSwipeBlocked: (NSWindow) -> Bool = { _ in false }
-    public var blocksNavigationSwipe: (NSWindow) -> Bool = { _ in false }
-    public var abortSwiping: (NSWindow) -> Void = { _ in }
-    public var ensureSwipeBlocker: (NSWindow, @escaping (NSWindow) -> Bool) -> Void = { _, _ in }
-    public var setScrollWheelHandler: (NSWindow, AnyObject, @escaping (NSEvent) -> Bool) -> Void = { _, _, _ in }
-    public var trackSwipe: (NSWindow, NSView, @escaping (NSEvent?) -> Void) -> Void = { _, _, _ in }
-    public var acceptsFirstMouse: (NSWindow) -> Bool = { _ in true }
-    public var removeAllHandlers: (NSWindow, AnyObject) -> Void = { _, _ in }
-    public var removeObserver: (NSWindow, AnyObject) -> Void = { _, _ in }
-    public var removeKeyHandler: (NSWindow, AnyObject, UInt16) -> Void = { _, _, _ in }
-    public var setKeyHandler: (NSWindow, AnyObject, UInt16, HandlerPriority, NSEvent.ModifierFlags?, @escaping (NSEvent) -> KeyHandlerResult) -> Void = { _, _, _, _, _, _ in }
-    public var setResponder: (NSWindow, AnyObject, HandlerPriority, @escaping () -> NSResponder?) -> Void = { _, _, _, _ in }
-    public var applyResponderIfNeeded: (NSWindow) -> Void = { _ in }
-
-    public init() {}
-}
-
 public extension LoomView {
     static var accessibilityTreeEnabled: () -> Bool = { true }
     static var readingOrder: ([Any], (items: [Any], frame: CGRect)?) -> [Any] = { items, header in (header?.items ?? []) + items }
-    static var defaultBackgroundColor: () -> CGColor = { NSColor.clear.cgColor }
-    static var defaultListBackgroundColor: () -> CGColor = { NSColor.clear.cgColor }
-    static var windowBridge = LoomWindowBridge()
-    static var isWindowLiveSwiping: (NSWindow) -> Bool { { windowBridge.inLiveSwiping($0) } }
-}
-
-public extension NSView {
-    func _mouseInside() -> Bool {
-        guard let window else { return false }
-        let point = window.mouseLocationOutsideOfEventStream
-        guard let hit = window.contentView?.hitTest(point) else { return false }
-        let transparent = (hit as? LoomEventTransparentView)?.isEventLess == true
-        return (transparent || hit === self || hit.isDescendant(of: self)) && NSPointInRect(convert(point, from: nil), bounds)
-    }
-
-    func onHorizontalSwipe(in window: NSWindow?, _ handler: @escaping (inout LoomSwipeTracker, Bool) -> Bool) {
-        guard let window else { return }
-        let bridge = LoomView.windowBridge
-        bridge.ensureSwipeBlocker(window) { !$0.sheets.isEmpty || LoomMenuPresenter.isShown }
-        bridge.setScrollWheelHandler(window, self) { [weak self, weak window] event in
-            guard event.phase == .began, let self, let window, !bridge.inLiveSwiping(window),
-                  !(self is LoomNavigationStage && bridge.navigationSwipeBlocked(window)),
-                  var tracker = LoomSwipeTracker(event, inverted: System.isScrollInverted), self._mouseInside(),
-                  handler(&tracker, true) else { return false }
-            bridge.trackSwipe(window, self) { [weak self] event in
-                guard let self else { return }
-                if let event, event.type == .scrollWheel, event.phase == .changed, !self._mouseInside() { return }
-                let flings = (self as? LoomNavigationStage)?.swipeBackUsesDistanceThreshold == false
-                guard var next = tracker.advanced(by: event, inverted: System.isScrollInverted, width: self.bounds.width, flings: flings) else { return }
-                _ = handler(&next, event != nil)
-                tracker = next
-            }
-            return false
-        }
-    }
+    static var defaultBackgroundColor: () -> CGColor = { CGColor(gray: 0, alpha: 0) }
+    static var defaultListBackgroundColor: () -> CGColor = { CGColor(gray: 0, alpha: 0) }
 }
