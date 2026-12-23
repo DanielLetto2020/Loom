@@ -16,6 +16,8 @@ final class OverrideSigningTests: XCTestCase {
         XCTAssertEqual(signer.verify(fileName: "other.loom", data: payload, sidecar: sidecar), .mismatch)
         XCTAssertEqual(signer.verify(fileName: "home.loom", data: Data("tampered".utf8), sidecar: sidecar), .mismatch)
         XCTAssertEqual(signer.verify(fileName: "home.loom", data: payload, sidecar: Data("bad".utf8)), .mismatch)
+        XCTAssertNil(LoomOverrideSigner.decode(Data(String(repeating: "+a", count: 32).utf8)))
+        XCTAssertNil(LoomOverrideSigner.decode(Data(String(repeating: "-0", count: 32).utf8)))
     }
 
     func testShortOrMissingKeyReportsNoKey() {

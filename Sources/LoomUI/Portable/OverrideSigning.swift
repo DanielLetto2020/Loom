@@ -56,7 +56,9 @@ public final class LoomOverrideSigner {
 
     public static func decode(_ sidecar: Data) -> Data? {
         let text = String(decoding: sidecar.prefix(256), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.utf8.count == LoomSHA256.digestLength * 2, text.count == text.utf8.count else { return nil }
+        guard text.utf8.count == LoomSHA256.digestLength * 2,
+              text.count == text.utf8.count,
+              text.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else { return nil }
         var out = [UInt8]()
         out.reserveCapacity(LoomSHA256.digestLength)
         var index = text.startIndex
