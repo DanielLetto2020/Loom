@@ -18,7 +18,7 @@ struct LoomLiveRules {
     }
 
     static func isStrings(_ path: String) -> Bool {
-        hasSuffix(path, "/Localizable.strings")
+        hasSuffix(path, "/Localizable.strings") || hasSuffix(path, "\\Localizable.strings")
     }
 
     static func isMock(_ path: String) -> Bool {
@@ -35,15 +35,23 @@ struct LoomLiveRules {
         return tail.count == wanted.count && tail.elementsEqual(wanted)
     }
 
-    private static let buildDirectory = Array("/.build/".utf8)
+    private static let buildDirectoryName = Array(".build".utf8)
+
+    private static func isSeparator(_ byte: UInt8) -> Bool {
+        byte == 0x2f || byte == 0x5c
+    }
 
     static func containsBuildDirectory(_ path: String) -> Bool {
         let bytes = Array(path.utf8)
-        let pattern = buildDirectory
-        guard bytes.count >= pattern.count else { return false }
-        var start = 0
-        while start + pattern.count <= bytes.count {
-            if bytes[start] == pattern[0], bytes[start..<(start + pattern.count)].elementsEqual(pattern) { return true }
+        let pattern = buildDirectoryName
+        guard bytes.count >= pattern.count + 2 else { return false }
+        var start = 1
+        while start + pattern.count < bytes.count {
+            if isSeparator(bytes[start - 1]),
+               isSeparator(bytes[start + pattern.count]),
+               bytes[start..<(start + pattern.count)].elementsEqual(pattern) {
+                return true
+            }
             start += 1
         }
         return false
@@ -80,8 +88,11 @@ struct LoomLiveChange {
     }
 
     func touchesImports(of source: URL) -> Bool {
-        let directory = source.deletingLastPathComponent().path + "/"
-        return sources.contains { $0.hasPrefix(directory) }
+        let base = source.deletingLastPathComponent().path
+        let hasTrailingSeparator = base.hasSuffix("/") || base.hasSuffix("\\")
+        let directory = hasTrailingSeparator ? base : base + "/"
+        let windowsDirectory = hasTrailingSeparator ? base : base + "\\"
+        return sources.contains { $0.hasPrefix(directory) || $0.hasPrefix(windowsDirectory) }
     }
 
     func recompiles(known: Set<String>, sourceIDs: [String], dependents: Set<String>, librariesChanged: Bool) -> (ids: Set<String>, retryingFailures: Set<String>) {

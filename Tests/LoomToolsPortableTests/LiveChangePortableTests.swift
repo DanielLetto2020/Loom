@@ -48,15 +48,16 @@ final class LiveChangePortableTests: XCTestCase {
             XCTAssertTrue(LoomLiveRules.isMock(mock), mock)
         }
         XCTAssertTrue(LoomLiveRules.isStrings("/a/ru.lproj/Localizable.strings"))
+        XCTAssertTrue(LoomLiveRules.isStrings(#"C:\a\ru.lproj\Localizable.strings"#))
         XCTAssertFalse(LoomLiveRules.isStrings("/a/OldLocalizable.strings"))
         XCTAssertFalse(LoomLiveRules.isStrings("Localizable.strings"))
     }
 
     func testBuildDirectoryIsAWholeComponentAtAnyDepth() {
-        for inside in ["/.build/a.loom", "/a/.build/debug/x/.build/a.loom", "a/.build/", "/пакет ы/.build/экран.loom"] {
+        for inside in ["/.build/a.loom", "/a/.build/debug/x/.build/a.loom", "a/.build/", "/пакет ы/.build/экран.loom", #"C:\a\.build\debug\a.loom"#, #"C:\a/.build\a.loom"#] {
             XCTAssertTrue(LoomLiveRules.containsBuildDirectory(inside), inside)
         }
-        for outside in ["", "/.build", ".build/a.loom", "/a.build/a.loom", "/a/.builds/a.loom", "/a/.Build/a.loom"] {
+        for outside in ["", "/.build", ".build/a.loom", "/a.build/a.loom", "/a/.builds/a.loom", "/a/.Build/a.loom", #"C:\a\.builds\a.loom"#] {
             XCTAssertFalse(LoomLiveRules.containsBuildDirectory(outside), outside)
         }
     }
@@ -136,6 +137,7 @@ final class LiveChangePortableTests: XCTestCase {
         XCTAssertFalse(change([path("/root/parts.loom")]).touchesImports(of: screen))
         XCTAssertFalse(change([path("/root/oneMore/parts.loom")]).touchesImports(of: screen))
         XCTAssertFalse(change([path("/root/one/parts.mock.loom")]).touchesImports(of: screen))
+        XCTAssertTrue(change([path("/parts.loom")]).touchesImports(of: URL(fileURLWithPath: "/screen.loom")))
     }
 
     func testRecompilesSourcesAndDependentsOrEverythingKnown() {
