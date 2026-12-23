@@ -7,11 +7,18 @@ const KEY_STEPS: f32 = 256.;
 /// A path whose straight middle is taken out. Its shadow is the shadow of the
 /// whole path with the columns and rows after `at` repeated `cut` times.
 pub(super) struct Slices {
-    pub path: Vec<u8>,
     pub matrix: Transform,
-    pub key: Vec<u8>,
     at: [f32; 2],
     cut: [f32; 2],
+}
+
+fn command_point_count(op: u32) -> usize {
+    match op {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 3,
+        _ => 0,
+    }
 }
 
 impl Slices {
@@ -36,15 +43,61 @@ impl Slices {
             self.cut[1] / size.height.0,
         ]
     }
+
+    pub fn append_key(&self, item: &Record, out: &mut Vec<u8>) {
+        let Some(commands) = item.path else { return };
+        out.reserve(item.p[16..].len() + commands.len());
+        out.extend_from_slice(&item.p[16..]);
+        for command in commands.as_chunks::<28>().0 {
+            let count = command_point_count(word(command, 0));
+            out.extend_from_slice(&command[..4]);
+            for n in 0..count {
+                let point = floats::<2>(command, 4 + 8 * n);
+                for (axis, origin) in [self.matrix.tx, self.matrix.ty].into_iter().enumerate() {
+                    let mut value = point[axis];
+                    if value * self.matrix.sx + origin > self.at[axis] {
+                        value -= self.cut[axis] / self.matrix.sx;
+                    }
+                    let pixels = value * self.matrix.sx + origin;
+                    out.extend_from_slice(&((pixels * KEY_STEPS).round() as i32).to_le_bytes());
+                }
+            }
+        }
+    }
+
+    pub fn build_path(&self, item: &Record) -> Vec<u8> {
+        let Some(commands) = item.path else {
+            return Vec::new();
+        };
+        let mut path = commands.to_vec();
+        for command in path.as_chunks_mut::<28>().0 {
+            let count = command_point_count(word(command, 0));
+            for n in 0..count {
+                let mut point = floats::<2>(command, 4 + 8 * n);
+                for (axis, origin) in [self.matrix.tx, self.matrix.ty].into_iter().enumerate() {
+                    if point[axis] * self.matrix.sx + origin > self.at[axis] {
+                        point[axis] -= self.cut[axis] / self.matrix.sx;
+                    }
+                    let place = 4 + 8 * n + 4 * axis;
+                    command[place..place + 4].copy_from_slice(&point[axis].to_le_bytes());
+                }
+            }
+        }
+        path
+    }
 }
 
+#[derive(Clone, Copy)]
 struct Edge {
     points: [[f32; 2]; 4],
     count: usize,
 }
 
-fn edges(commands: &[u8], m: Transform) -> Option<Vec<Edge>> {
-    let mut out = Vec::new();
+const MAX_EDGES: usize = LONGEST + 1;
+const MAX_STOPS: usize = MAX_EDGES * 4;
+
+fn edges(commands: &[u8], m: Transform, out: &mut [Edge; MAX_EDGES]) -> Option<usize> {
+    let mut len = 0usize;
     let (mut from, mut start) = ([0f32; 2], [0f32; 2]);
     let line = |a, b| Edge {
         points: [a, b, a, b],
@@ -57,56 +110,95 @@ fn edges(commands: &[u8], m: Transform) -> Option<Vec<Edge>> {
         };
         match word(command, 0) {
             0 => {
-                if !out.is_empty() {
-                    out.push(line(from, start));
+                if len != 0 {
+                    out[len] = line(from, start);
+                    len += 1;
                 }
                 (from, start) = (point(0), point(0));
             }
             1 => {
-                out.push(line(from, point(0)));
+                out[len] = line(from, point(0));
+                len += 1;
                 from = point(0);
             }
             2 => {
-                out.push(Edge {
+                out[len] = Edge {
                     points: [from, point(0), point(1), from],
                     count: 3,
-                });
+                };
+                len += 1;
                 from = point(1);
             }
             3 => {
-                out.push(Edge {
+                out[len] = Edge {
                     points: [from, point(0), point(1), point(2)],
                     count: 4,
-                });
+                };
+                len += 1;
                 from = point(2);
             }
             4 => {
-                out.push(line(from, start));
+                out[len] = line(from, start);
+                len += 1;
                 from = start;
             }
             _ => return None,
         }
     }
-    out.push(line(from, start));
-    Some(out)
+    out[len] = line(from, start);
+    len += 1;
+    Some(len)
 }
 
 fn widest_gap(edges: &[Edge], axis: usize) -> Option<(f32, f32)> {
-    let mut stops: Vec<f32> = edges
-        .iter()
-        .flat_map(|edge| edge.points[..edge.count].iter().map(|p| p[axis]))
-        .collect();
+    let mut stops = [0f32; MAX_STOPS];
+    let mut stops_len = 0usize;
+    let mut spans = [(0f32, 0f32); MAX_EDGES];
+    let mut spans_len = 0usize;
+    for edge in edges {
+        let points = &edge.points[..edge.count];
+        let first_other = points[0][1 - axis];
+        let mut flat = true;
+        let mut min_a = f32::INFINITY;
+        let mut max_a = f32::NEG_INFINITY;
+        let mut has_nan = false;
+        for p in points {
+            let v = p[axis];
+            stops[stops_len] = v;
+            stops_len += 1;
+            if p[1 - axis] != first_other {
+                flat = false;
+            }
+            if v.is_nan() {
+                has_nan = true;
+            } else {
+                if v < min_a {
+                    min_a = v;
+                }
+                if v > max_a {
+                    max_a = v;
+                }
+            }
+        }
+        if !flat {
+            if has_nan {
+                return None;
+            }
+            spans[spans_len] = (min_a, max_a);
+            spans_len += 1;
+        }
+    }
+    let stops = &mut stops[..stops_len];
     stops.sort_by(f32::total_cmp);
+    let spans = &spans[..spans_len];
     stops
         .windows(2)
         .map(|pair| (pair[0], pair[1]))
         .filter(|&(low, high)| {
-            edges.iter().all(|edge| {
-                let points = &edge.points[..edge.count];
-                points.iter().all(|p| p[axis] <= low)
-                    || points.iter().all(|p| p[axis] >= high)
-                    || points.iter().all(|p| p[1 - axis] == points[0][1 - axis])
-            })
+            !(high - low < SHORTEST_CUT)
+                && spans
+                    .iter()
+                    .all(|&(min_a, max_a)| max_a <= low || min_a >= high)
         })
         .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
 }
@@ -125,10 +217,15 @@ pub(super) fn slices(item: &Record, m: Transform, reach: f32) -> Option<Slices> 
     {
         return None;
     }
-    let edges = edges(commands, m)?;
+    let mut edge_buf = [Edge {
+        points: [[0.; 2]; 4],
+        count: 0,
+    }; MAX_EDGES];
+    let edge_len = edges(commands, m, &mut edge_buf)?;
+    let edges = &edge_buf[..edge_len];
     let (mut at, mut cut) = ([0f32; 2], [0f32; 2]);
     for axis in 0..2 {
-        let Some((low, high)) = widest_gap(&edges, axis) else {
+        let Some((low, high)) = widest_gap(edges, axis) else {
             continue;
         };
         let kept = low.ceil() + reach + 1.;
@@ -140,34 +237,5 @@ pub(super) fn slices(item: &Record, m: Transform, reach: f32) -> Option<Slices> 
     if cut == [0.; 2] {
         return None;
     }
-    let mut path = commands.to_vec();
-    let mut key = item.p[16..].to_vec();
-    for command in path.as_chunks_mut::<28>().0 {
-        let count = match word(command, 0) {
-            0 | 1 => 1,
-            2 => 2,
-            3 => 3,
-            _ => 0,
-        };
-        key.extend_from_slice(&command[..4]);
-        for n in 0..count {
-            let mut point = floats::<2>(command, 4 + 8 * n);
-            for (axis, origin) in [m.tx, m.ty].into_iter().enumerate() {
-                if point[axis] * m.sx + origin > at[axis] {
-                    point[axis] -= cut[axis] / m.sx;
-                }
-                let place = 4 + 8 * n + 4 * axis;
-                command[place..place + 4].copy_from_slice(&point[axis].to_le_bytes());
-                let pixels = point[axis] * m.sx + origin;
-                key.extend(((pixels * KEY_STEPS).round() as i32).to_le_bytes());
-            }
-        }
-    }
-    Some(Slices {
-        path,
-        matrix: m,
-        key,
-        at,
-        cut,
-    })
+    Some(Slices { matrix: m, at, cut })
 }

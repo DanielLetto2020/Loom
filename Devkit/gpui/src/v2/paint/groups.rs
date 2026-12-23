@@ -497,10 +497,11 @@ impl Painter<'_, '_> {
         let mut raster = shape;
         let mut repeated = [0.; 4];
         match (&sliced, &panel_record) {
-            (Some((slices, _)), _) => {
+            (Some((slices, index)), _) => {
                 raster = slices.shrink(shape);
                 repeated = slices.repeated(shape);
-                cache::write_slices_key(&mut self.cache.lookup_key, &slices.key, sigma, raster);
+                cache::write_slices_key(&mut self.cache.lookup_key, &[], sigma, raster);
+                slices.append_key(&self.items[*index], &mut self.cache.lookup_key);
             }
             (None, Some(quad)) => {
                 cache::write_shadow_key(&mut self.cache.lookup_key, &quad[..], drawn, sigma, source);
@@ -530,7 +531,7 @@ impl Painter<'_, '_> {
                 let path;
                 let (items, range, matrix) = match (sliced, &panel_record) {
                     (Some((slices, index)), _) => {
-                        commands = Rc::from(slices.path);
+                        commands = Rc::from(slices.build_path(&self.items[index]));
                         path = [Record {
                             path: Some(&commands),
                             ..Record::leaf(6, self.items[index].p)
