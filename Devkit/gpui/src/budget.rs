@@ -16,6 +16,7 @@ const PAGE_HEIGHTS: usize = (PAGE / SHORT_PAGE_HEIGHT).ilog2() as usize + 1;
 #[derive(Default)]
 pub struct ScratchLevel {
     pub recent: [Option<usize>; 2],
+    open: [Vec<usize>; PAGE_HEIGHTS],
     available: [Vec<usize>; PAGE_HEIGHTS],
 }
 
@@ -25,8 +26,16 @@ impl ScratchLevel {
     }
 
     pub fn add(&mut self, index: usize, height: u32) {
+        let bucket = Self::bucket(height);
         self.recent = [Some(index), self.recent[0]];
-        self.available[Self::bucket(height)].push(index);
+        self.open[bucket].push(index);
+        self.available[bucket].push(index);
+    }
+
+    pub fn open_from(&self, needed: u32) -> impl Iterator<Item = usize> + '_ {
+        self.open[Self::bucket(needed)..]
+            .iter()
+            .flat_map(|pages| pages.iter().rev().copied())
     }
 
     pub fn take(&mut self, needed: u32) -> Option<usize> {
@@ -35,18 +44,22 @@ impl ScratchLevel {
 
     pub fn clear(&mut self) {
         self.recent = [None; 2];
+        for pages in &mut self.open {
+            pages.clear();
+        }
         for pages in &mut self.available {
             pages.clear();
         }
     }
 }
 
+const MAX_SHELVES: usize = 8;
+
 #[derive(Default)]
 pub struct ScratchShelf {
     pub needed: u32,
-    x: u32,
-    y: u32,
-    row_height: u32,
+    shelves: [(u32, u32, u32); MAX_SHELVES],
+    count: u8,
 }
 
 impl ScratchShelf {
@@ -55,21 +68,51 @@ impl ScratchShelf {
         if w > PAGE || h > height {
             return None;
         }
-        let wrap = self.x + w > PAGE;
-        let y = if wrap { self.y + self.row_height } else { self.y };
-        if y + h > height {
+        let mut best: Option<(usize, u32)> = None;
+        for i in 0..self.count as usize {
+            let (sx, sy, sh) = self.shelves[i];
+            if !sx.checked_add(w).is_some_and(|end| end <= PAGE) {
+                continue;
+            }
+            if h <= sh {
+                let waste = sh - h;
+                if best.is_none_or(|(_, prev)| waste < prev) {
+                    best = Some((i, waste));
+                }
+            } else if sy + sh == self.needed && sy.checked_add(h).is_some_and(|end| end <= height) {
+                let waste = h - sh;
+                if best.is_none_or(|(_, prev)| waste < prev) {
+                    best = Some((i, waste));
+                }
+            }
+        }
+        if let Some((index, _)) = best {
+            let (sx, sy, sh) = &mut self.shelves[index];
+            let at = (*sx + GUTTER, *sy + GUTTER);
+            *sx += w;
+            if h > *sh {
+                *sh = h;
+                self.needed = *sy + *sh;
+            }
+            return Some(at);
+        }
+        let y = self.needed;
+        let end = y.checked_add(h)?;
+        if end > height {
             return None;
         }
-        if wrap {
-            self.y = y;
-            self.x = 0;
-            self.row_height = 0;
-        }
-        let at = (self.x + GUTTER, self.y + GUTTER);
-        self.x += w;
-        self.row_height = self.row_height.max(h);
-        self.needed = self.needed.max(self.y + self.row_height);
-        Some(at)
+        let slot = if (self.count as usize) < MAX_SHELVES {
+            let i = self.count as usize;
+            self.count += 1;
+            i
+        } else {
+            (0..MAX_SHELVES)
+                .min_by_key(|&i| PAGE - self.shelves[i].0)
+                .unwrap_or(0)
+        };
+        self.shelves[slot] = (w, y, h);
+        self.needed = end;
+        Some((GUTTER, y + GUTTER))
     }
 }
 
@@ -137,6 +180,35 @@ mod tests {
         assert_eq!(page.alloc(256, 2000, 48), Some((2, 206)));
         assert_eq!(page.needed, 256);
         assert_eq!(page.alloc(256, 2000, 1), None);
+    }
+
+    #[test]
+    fn wrapped_shelf_keeps_previous_row_tail_available() {
+        let mut page = ScratchShelf::default();
+        assert_eq!(page.alloc(512, 1200, 100), Some((2, 2)));
+        assert_eq!(page.alloc(512, 1200, 100), Some((2, 106)));
+        assert_eq!(page.needed, 208);
+        assert_eq!(page.alloc(512, 500, 80), Some((1206, 2)));
+        assert_eq!(page.needed, 208);
+        assert_eq!(page.alloc(512, 300, 120), Some((1206, 106)));
+        assert_eq!(page.needed, 228);
+        assert_eq!(page.alloc(512, 200, 200), Some((1510, 106)));
+        assert_eq!(page.needed, 308);
+    }
+
+    #[test]
+    fn scratch_level_searches_smallest_fitting_open_pages_first() {
+        let mut level = ScratchLevel::default();
+        level.add(0, 256);
+        level.add(1, 512);
+        level.add(2, 1024);
+        level.add(3, 256);
+        assert_eq!(level.open_from(256).collect::<Vec<_>>(), [3, 0, 1, 2]);
+        assert_eq!(level.open_from(512).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(level.open_from(1024).collect::<Vec<_>>(), [2]);
+        assert_eq!(level.open_from(2048).collect::<Vec<_>>(), Vec::<usize>::new());
+        level.clear();
+        assert_eq!(level.open_from(256).collect::<Vec<_>>(), Vec::<usize>::new());
     }
 
     #[test]

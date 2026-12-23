@@ -379,20 +379,24 @@ impl Cache {
         if depth >= self.levels.len() {
             self.levels.resize_with(depth + 1, Default::default);
         }
-        for index in self.levels[depth].recent.into_iter().flatten() {
+        let needed = crate::budget::scratch_page_height(padded_height);
+        for index in self.levels[depth].open_from(needed) {
             let Some((x, y)) = self.pages[index].alloc(w, h) else {
                 continue;
             };
             if let Some(owner) = self.pages[index].owner {
-                let needed = self.pages[index].shelf.needed;
-                self.pages[owner].shelf.needed = self.pages[owner].shelf.needed.max(needed);
+                let used = self.pages[index].shelf.needed;
+                self.pages[owner].shelf.needed = self.pages[owner].shelf.needed.max(used);
             }
             return Ok(Some((index, x, y)));
         }
-        let needed = crate::budget::scratch_page_height(padded_height);
         let owner = depth
             .checked_sub(2)
-            .and_then(|source| self.levels[source].take(needed))
+            .and_then(|limit| {
+                (0..=limit)
+                    .rev()
+                    .find_map(|source| self.levels[source].take(needed))
+            })
             .map(|index| self.pages[index].owner.unwrap_or(index));
         let (height, texture) = if let Some(index) = owner {
             let page = &self.pages[index];
