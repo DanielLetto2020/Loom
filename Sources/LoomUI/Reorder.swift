@@ -1,5 +1,6 @@
-import AppKit
+import Foundation
 import LoomCore
+import LoomCoreAnimationCA
 
 final class LoomLift {
     let host: LoomRaisedView
@@ -419,32 +420,5 @@ extension LoomView {
         if animated, old.size == frame.size {
             renderer.slideAdditively(gap, from: old.origin, to: frame.origin, curve: LoomView.reorderSlide)
         }
-    }
-
-    func moveActions(for e: Element) -> [NSAccessibilityCustomAction] {
-        guard reorder == nil, let (fe, group) = reorderItem(containing: e), let index = reorderIndex(fe, group), let range = moveRange(fe, around: index) else { return [] }
-        let horizontal = group.layoutChildren.first?.layoutParent.map(LoomView.lineIsHorizontal) ?? false
-        return ReorderMove.available(from: index, in: range).map { move in
-            let title = move.title(horizontal: horizontal)
-            return NSAccessibilityCustomAction(name: localizedMove(title.key, title.fallback), handler: { [weak self, weak group] in
-                guard let self, let group else { return false }
-                return self.accessibilityMove(group, by: move.offset)
-            })
-        }
-    }
-
-    private func localizedMove(_ key: String, _ fallback: String) -> String {
-        let s = runtime.environment?.localized(key) ?? key
-        return s == key ? fallback : s
-    }
-
-    func accessibilityMove(_ group: Element, by offset: Int) -> Bool {
-        guard reorder == nil, let fe = group.parent, fe.kind == .forEach, fe.style.onMove != nil, let from = reorderIndex(fe, group) else { return false }
-        let to = from + offset
-        guard let range = moveRange(fe, around: from), range.contains(to), runtime.moveRow(fe, from: from, to: to) else { return false }
-        updateForReorder(animation: 0, curve: nil)
-        runtime.performMove(fe, from: from, to: to)
-        NSAccessibility.post(element: self, notification: .layoutChanged)
-        return true
     }
 }

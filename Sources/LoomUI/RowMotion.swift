@@ -1,5 +1,6 @@
-import AppKit
+import Foundation
 import LoomCore
+import LoomCoreAnimationCA
 
 public extension LoomRowMotionPolicy {
     var curve: CAMediaTimingFunctionName { CAMediaTimingFunctionName(rawValue: curveName) }
@@ -24,15 +25,15 @@ public final class LoomRowMotion {
         public var frame: CGRect
         public let isLayerless: Bool
         public let natives: [CALayer]
-        public var hostedView: NSView?
         public var isClipping: Bool
+        var hostedHandle: AnyObject?
 
-        public init(layers: [CALayer], frame: CGRect, isLayerless: Bool, natives: [CALayer], hostedView: NSView? = nil, isClipping: Bool = false) {
+        init(layers: [CALayer], frame: CGRect, isLayerless: Bool, natives: [CALayer], hostedHandle: AnyObject?, isClipping: Bool) {
             self.layers = layers
             self.frame = frame
             self.isLayerless = isLayerless
             self.natives = natives
-            self.hostedView = hostedView
+            self.hostedHandle = hostedHandle
             self.isClipping = isClipping
         }
     }
@@ -67,7 +68,7 @@ public final class LoomRowMotion {
         }
         for (id, target) in targets {
             var drawnFrames: [ObjectIdentifier: CGRect] = [:]
-            if target.hostedView == nil {
+            if target.hostedHandle == nil {
                 for layer in target.layers where LoomRowMotionRuntimePlan.shouldCaptureDrawnLayer(isLayerless: target.isLayerless, isFirst: layer === target.layers.first) {
                     if let frame = Self.frame(of: layer, presented: true, in: root) {
                         drawnFrames[ObjectIdentifier(layer)] = frame
@@ -81,7 +82,7 @@ public final class LoomRowMotion {
                 }
             }
             var inner: [ObjectIdentifier: CGFloat] = [:]
-            if target.hostedView == nil, reshaping.contains(id) {
+            if target.hostedHandle == nil, reshaping.contains(id) {
                 let motion = Self.innerMotion(presented: true, root: root)
                 for layer in target.layers { motion.capture(layer, into: &inner) }
             }
@@ -114,7 +115,7 @@ public final class LoomRowMotion {
         let down = LoomRowMotionRuntimePlan.verticalDirection(isFlipped: view.isFlipped)
         let held = motion.anchor.flatMap { anchor in
             targets[anchor].flatMap { target in
-                captured[anchor]?.heldShift(to: target.frame, drawnBy: target.isLayerless && target.hostedView == nil ? target.layers : nil) {
+                captured[anchor]?.heldShift(to: target.frame, drawnBy: target.isLayerless && target.hostedHandle == nil ? target.layers : nil) {
                     Self.frame(of: $0, presented: false, in: root)
                 }
             }
@@ -132,7 +133,7 @@ public final class LoomRowMotion {
         CATransaction.begin()
         for (id, target) in targets {
             let previous = captured[id]
-            let isHosted = target.hostedView != nil
+            let isHosted = target.hostedHandle != nil
             let entry = policy.entry(of: id, in: motion, captured: previous != nil, hosted: isHosted)
             let entering = entry.contains(.enters)
             let old = entry.start(captured: previous?.frame, target: target.frame, offset: motion.enterOffset[id], down: down)
@@ -224,22 +225,24 @@ public final class LoomRowMotion {
 
     private func clip(_ layer: CALayer, row: CGRect, from old: CGFloat, down: CGFloat, root: CALayer) {
         let reused = layer.mask?.name == Self.clipKey ? layer.mask : nil
-        guard layer.mask == nil || reused != nil, abs(old - row.height) > policy.resizeTolerance else { return }
-        func region(_ height: CGFloat) -> CGRect {
-            layer.convert(LoomRowCapture.clipRegion(of: row, height: height, down: down), from: root)
-        }
-        let start = region(old)
-        let end = region(row.height)
+        guard let geometry = LoomRowMotionMath.clipGeometry(
+            row: row,
+            oldHeight: old,
+            down: down,
+            tolerance: policy.resizeTolerance,
+            hasForeignMask: layer.mask != nil && reused == nil,
+            convert: { layer.convert($0, from: root) }
+        ) else { return }
         let mask = reused ?? CALayer()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         mask.name = Self.clipKey
-        mask.backgroundColor = NSColor.black.cgColor
-        mask.frame = end
+        mask.backgroundColor = CGColor(gray: 0, alpha: 1)
+        mask.frame = geometry.maskFrame
         layer.mask = mask
         CATransaction.commit()
-        let bounds = Self.boundsAnimation(from: CGRect(origin: .zero, size: start.size), to: CGRect(origin: .zero, size: end.size))
-        let position = Self.positionAnimation(from: CGPoint(x: start.midX, y: start.midY), to: CGPoint(x: end.midX, y: end.midY))
+        let bounds = Self.boundsAnimation(from: geometry.startBounds, to: geometry.endBounds)
+        let position = Self.positionAnimation(from: geometry.startPosition, to: geometry.endPosition)
         let group = CAAnimationGroup()
         group.animations = [bounds, position]
         group.duration = policy.duration
@@ -265,10 +268,10 @@ public final class LoomRowMotion {
         guard let superlayer = layer.superlayer else { return }
         let sign = Self.axisSign(from: root, to: superlayer)
         let delta = (old.minY - new.minY) * sign
-        move(layer, delta: NSMakePoint(0, delta), entering: entering)
-        if resizes, !entering, layer.delegate is NSView, abs(old.height - new.height) > 0.25 {
+        move(layer, delta: CGPoint(x: 0, y: delta), entering: entering)
+        if let startBounds = LoomRowMotionMath.resizeStartBounds(from: old, to: new, layerBounds: layer.bounds, resizes: resizes, entering: entering, isHostedViewLayer: layer.isHostFlipped != nil) {
             layer.removeAnimation(forKey: Self.boundsKey)
-            let bounds = Self.boundsAnimation(from: NSMakeRect(layer.bounds.minX, layer.bounds.minY, layer.bounds.width, old.height), to: layer.bounds)
+            let bounds = Self.boundsAnimation(from: startBounds, to: layer.bounds)
             bounds.duration = policy.duration
             bounds.timingFunction = policy.timing
             bounds.isRemovedOnCompletion = true
@@ -286,18 +289,19 @@ public final class LoomRowMotion {
     private func moveDrawnLayer(_ layer: CALayer, from old: CGRect, to new: CGRect, in root: CALayer, resizes: Bool) {
         guard let superlayer = layer.superlayer else { return }
         let animatesBounds = resizes && layer.animation(forKey: "bounds") != nil
-        let from = superlayer.convert(CGPoint(x: old.midX, y: animatesBounds ? old.midY : old.minY), from: root)
-        let to = superlayer.convert(CGPoint(x: new.midX, y: animatesBounds ? new.midY : new.minY), from: root)
+        let delta = LoomRowMotionMath.drawnLayerDelta(from: old, to: new, resizes: resizes, animatesBounds: animatesBounds) {
+            superlayer.convert($0, from: root)
+        }
         if resizes {
             layer.removeAnimation(forKey: "position")
         }
-        move(layer, delta: CGPoint(x: resizes ? from.x - to.x : 0, y: from.y - to.y))
+        move(layer, delta: delta)
     }
 
     private func move(_ layer: CALayer, delta: CGPoint, entering: Bool = false) {
         layer.removeAnimation(forKey: Self.positionKey)
         layer.removeAnimation(forKey: Self.enterKey)
-        guard abs(delta.x) > 0.25 || abs(delta.y) > 0.25 else { return }
+        guard abs(delta.x) > LoomRowMotionMath.positionTolerance || abs(delta.y) > LoomRowMotionMath.positionTolerance else { return }
         layer.add(Self.slide(from: delta, duration: policy.duration, timing: policy.timing), forKey: entering ? Self.enterKey : Self.positionKey)
     }
 
@@ -334,7 +338,7 @@ public final class LoomRowMotion {
     }
 
     public static func glide(values: [CGFloat], keyTimes: [NSNumber], beginTime: Double, duration: Double) -> CAKeyframeAnimation {
-        let animation = verticalKeyframes(values: values.map { NSValue(point: NSMakePoint(0, $0)) }, keyTimes: keyTimes, duration: duration)
+        let animation = verticalKeyframes(values: values.map { NSValue(point: CGPoint(x: 0, y: $0)) }, keyTimes: keyTimes, duration: duration)
         animation.fillMode = .both
         animation.isRemovedOnCompletion = false
         animation.beginTime = beginTime
@@ -358,7 +362,7 @@ public final class LoomRowMotion {
             guard !Self.movesItself(child) else { return }
             child.removeAnimation(forKey: Self.innerKey)
             guard distance != 0 else { return }
-            child.add(Self.slide(from: NSMakePoint(0, distance * Self.axisSign(from: root, to: parent)), duration: policy.duration, timing: policy.timing), forKey: Self.innerKey)
+            child.add(Self.slide(from: CGPoint(x: 0, y: distance * Self.axisSign(from: root, to: parent)), duration: policy.duration, timing: policy.timing), forKey: Self.innerKey)
         }
     }
 
@@ -392,11 +396,6 @@ public final class LoomRowMotion {
         return nil
     }
 
-    public static func hostedTarget(_ view: NSView, root: CALayer, presented: Bool) -> Target? {
-        guard view.superview != nil, let layer = view.layer, let frame = frame(of: layer, presented: presented, in: root) else { return nil }
-        return Target(layers: [layer], frame: frame, isLayerless: false, natives: [], hostedView: view)
-    }
-
     public static func drawnTarget(of element: Element, view: LoomView, root: CALayer, presented: Bool) -> Target? {
         let layers = renderLayers(in: element)
         let natives = nativeLayers(in: element, view: view, rowLayers: layers)
@@ -415,7 +414,7 @@ public final class LoomRowMotion {
             }
         }
         guard !layers.isEmpty || !natives.isEmpty else { return nil }
-        return Target(layers: layers, frame: frame, isLayerless: rowLayer == nil, natives: natives, isClipping: isClipping)
+        return Target(layers: layers, frame: frame, isLayerless: rowLayer == nil, natives: natives, hostedHandle: nil, isClipping: isClipping)
     }
 
     public static func renderLayers(in element: Element) -> [CALayer] {
@@ -429,10 +428,8 @@ public final class LoomRowMotion {
     private static func snapshot(_ target: Target, root: CALayer) -> CGImage? {
         let layers = target.layers + target.natives
         guard layers.contains(where: { !$0.isHidden }) else { return nil }
-        if let view = target.hostedView, !view.isHidden, view.bounds.width >= 1, view.bounds.height >= 1,
-           let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
-            view.cacheDisplay(in: view.bounds, to: rep)
-            return rep.cgImage
+        if let handled = target.hostedSnapshotImage() {
+            return handled
         }
         return LoomLayerSnapshot.image(of: layers, in: target.frame, relativeTo: root, scale: root.contentsScale)
     }

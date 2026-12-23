@@ -35,6 +35,33 @@ extension CALayer {
     var isHostFlipped: Bool? { (delegate as? NSView)?.isFlipped }
 }
 
+public extension LoomRowMotion.Target {
+    var hostedView: NSView? {
+        get { hostedHandle as? NSView }
+        set { hostedHandle = newValue }
+    }
+
+    init(layers: [CALayer], frame: CGRect, isLayerless: Bool, natives: [CALayer], hostedView: NSView? = nil, isClipping: Bool = false) {
+        self.init(layers: layers, frame: frame, isLayerless: isLayerless, natives: natives, hostedHandle: hostedView, isClipping: isClipping)
+    }
+}
+
+extension LoomRowMotion.Target {
+    func hostedSnapshotImage() -> CGImage?? {
+        guard let view = hostedView, !view.isHidden, view.bounds.width >= 1, view.bounds.height >= 1,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        return .some(rep.cgImage)
+    }
+}
+
+public extension LoomRowMotion {
+    static func hostedTarget(_ view: NSView, root: CALayer, presented: Bool) -> Target? {
+        guard view.superview != nil, let layer = view.layer, let frame = frame(of: layer, presented: presented, in: root) else { return nil }
+        return Target(layers: [layer], frame: frame, isLayerless: false, natives: [], hostedView: view)
+    }
+}
+
 extension LoomFont {
     func width(of text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: self]).width }
 }
