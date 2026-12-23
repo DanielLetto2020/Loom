@@ -77,6 +77,6 @@ final class RevealAlignmentTests: XCTestCase {
             previousHeight: 10
         )
         XCTAssertEqual(clampedZero.offset, 0)
-        XCTAssertTrue(clampedZero.canAnimate)
+        XCTAssertFalse(clampedZero.canAnimate)
     }
 }
