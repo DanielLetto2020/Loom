@@ -390,6 +390,24 @@ final class FormatBuiltinTests: XCTestCase {
         }
     }
 
+    func testEnvironmentTimeZoneRejectsOutOfRangeOffsets() {
+        let previous = ProcessInfo.processInfo.environment["LOOM_TIMEZONE"]
+        defer {
+            if let previous { setenv("LOOM_TIMEZONE", previous, 1) } else { unsetenv("LOOM_TIMEZONE") }
+        }
+        setenv("LOOM_TIMEZONE", "GMT+1500", 1)
+        XCTAssertEqual(LoomEnvironmentDefaults.timeZone, TimeZone.current)
+        setenv("LOOM_TIMEZONE", "GMT-1800", 1)
+        XCTAssertEqual(LoomEnvironmentDefaults.timeZone, TimeZone.current)
+        setenv("LOOM_TIMEZONE", "GMT+0300", 1)
+        XCTAssertEqual(LoomEnvironmentDefaults.timeZone.secondsFromGMT(), 10_800)
+        #if os(Linux) || os(Windows)
+        if let outOfRange = TimeZone(secondsFromGMT: 54_000) {
+            XCTAssertEqual(LoomLocaleFormatters.formatterZone(outOfRange, at: Date(timeIntervalSince1970: 0)).secondsFromGMT(), 0)
+        }
+        #endif
+    }
+
     func testSystemClockLocaleIsIndependentOfTheDocumentLocale() {
         for includeDate in [true, false] {
             let clock = LoomStandardLibrary.clockFormatter(includeDate: includeDate, environment: ["LOOM_CLOCK_LOCALE": "en_AU", "LOOM_LOCALE": "en_US"])

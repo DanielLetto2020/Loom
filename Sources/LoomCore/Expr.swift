@@ -497,8 +497,9 @@ public enum LoomEnvironmentDefaults {
     }
 
     public static var timeZone: TimeZone {
-        guard let name = ProcessInfo.processInfo.environment["LOOM_TIMEZONE"], !name.isEmpty else { return .current }
-        return TimeZone(identifier: name) ?? .current
+        guard let name = ProcessInfo.processInfo.environment["LOOM_TIMEZONE"], !name.isEmpty,
+              let zone = TimeZone(identifier: name), abs(zone.secondsFromGMT()) < 54_000 else { return .current }
+        return zone
     }
 }
 

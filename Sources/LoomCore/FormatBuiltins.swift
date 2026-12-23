@@ -113,9 +113,12 @@ public enum LoomLocaleFormatters {
 
     static func formatterZone(_ zone: TimeZone, at date: Date) -> TimeZone {
         #if os(Windows)
-        return TimeZone(secondsFromGMT: zone.secondsFromGMT(for: date)) ?? LoomDate.utc
+        let offset = zone.secondsFromGMT(for: date)
+        return abs(offset) < 54_000 ? (TimeZone(secondsFromGMT: offset) ?? LoomDate.utc) : LoomDate.utc
         #elseif os(Linux)
-        return hasFile(zone) ? zone : TimeZone(secondsFromGMT: zone.secondsFromGMT(for: date)) ?? LoomDate.utc
+        if hasFile(zone) { return zone }
+        let offset = zone.secondsFromGMT(for: date)
+        return abs(offset) < 54_000 ? (TimeZone(secondsFromGMT: offset) ?? LoomDate.utc) : LoomDate.utc
         #else
         return zone
         #endif
