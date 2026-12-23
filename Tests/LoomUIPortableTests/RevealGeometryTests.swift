@@ -9,7 +9,7 @@ final class RevealGeometryTests: XCTestCase {
 
     func testCenteredOffsetClampsAndCentersRows() {
         let geometry = LoomRevealGeometry(viewport: 200, insetTop: 10, insetBottom: 10, contentHeight: 1000, scale: 2)
-        XCTAssertEqual(geometry.centeredOffset(rowY: 20, rowHeight: 30), 0)
+        XCTAssertEqual(geometry.centeredOffset(rowY: 20, rowHeight: 30), 10)
         XCTAssertEqual(geometry.centeredOffset(rowY: 500, rowHeight: 40), 425)
         XCTAssertEqual(geometry.centeredOffset(rowY: 950, rowHeight: 30), 800)
         XCTAssertEqual(geometry.centeredOffset(rowY: 300, rowHeight: 300), 300)

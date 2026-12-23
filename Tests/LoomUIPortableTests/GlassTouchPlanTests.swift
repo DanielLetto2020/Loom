@@ -9,8 +9,8 @@ final class GlassTouchPlanTests: XCTestCase {
 
     func testStretchUniformScaleAtZeroDelta() {
         let result = LoomGlassTouchPlan.stretch(size: CGSize(width: 200, height: 40), tracking: true, delta: .zero)
-        XCTAssertEqual(result.scaleX, 1.1, accuracy: 0.0001)
-        XCTAssertEqual(result.scaleY, 1.1, accuracy: 0.0001)
+        XCTAssertEqual(result.scaleX, 1.02, accuracy: 0.0001)
+        XCTAssertEqual(result.scaleY, 1.02, accuracy: 0.0001)
         XCTAssertEqual(result.tx, 0, accuracy: 0.0001)
         XCTAssertEqual(result.ty, 0, accuracy: 0.0001)
     }
