@@ -27,10 +27,9 @@ public final class LoomPresentationHost: NSView {
     public override var wantsUpdateLayer: Bool { true }
     public override func updateLayer() {}
     public override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden, let owner, let element, element.rendered else { return nil }
+        guard let owner, let element else { return nil }
         let local = convert(point, from: superview)
-        guard bounds.contains(local) else { return nil }
-        let inParent = CGPoint(x: local.x + element.frame.minX, y: local.y + element.frame.minY)
+        guard let inParent = LoomPresentationHostPlan.hitTestParentPoint(local: local, bounds: bounds, elementFrame: element.frame, isHidden: isHidden, rendered: element.rendered) else { return nil }
         if LoomView.foregroundHit(element, inParent) { return owner }
         if let hit = owner.resolveNativeHit(super.hitTest(point), point: point, root: self, rootHit: nil), hit !== self { return hit }
         return nil
@@ -51,13 +50,13 @@ final class LoomHostedPresentation {
 
     func originalFrame(in root: CALayer) -> CGRect? {
         guard let element, let originalLayer, Renderer.reaches(originalLayer, root) else { return nil }
-        return originalLayer.convert(element.frame.offsetBy(dx: originalOffset.x, dy: originalOffset.y), to: root)
+        return originalLayer.convert(LoomPresentationHostPlan.originalFrame(elementFrame: element.frame, offset: originalOffset), to: root)
     }
 }
 
 extension LoomFlights {
     static var overlays: [ObjectIdentifier: LoomPresentationHost] = [:]
-    static let dropKey = "loom.flight.drop"
+    static let dropKey = LoomPresentationHostPlan.dropKey
 
     static func contentView(of window: LoomHostWindow) -> NSView? {
         (window as? NSWindow)?.contentView
@@ -87,8 +86,9 @@ extension LoomFlights {
     static func releaseOverlay(_ window: LoomHostWindow?) {
         guard let window else { return }
         let key = ObjectIdentifier(window)
-        guard let overlay = overlays[key], !registry.usesOverlay(of: window),
-              overlay.layer?.sublayers?.contains(where: { $0.animation(forKey: dropKey) != nil }) != true else { return }
+        guard let overlay = overlays[key] else { return }
+        let hasDropAnimation = overlay.layer?.sublayers?.contains(where: { $0.animation(forKey: dropKey) != nil }) == true
+        guard LoomPresentationHostPlan.shouldReleaseOverlay(usesOverlay: registry.usesOverlay(of: window), hasDropAnimation: hasDropAnimation) else { return }
         overlay.removeFromSuperview()
         overlays[key] = nil
     }
@@ -99,9 +99,9 @@ extension LoomFlights {
         parked.contents = snapshot
         parked.contentsGravity = .resize
         parked.cornerRadius = launch.cornerRadius
-        parked.masksToBounds = launch.cornerRadius > 0
+        parked.masksToBounds = LoomPresentationHostPlan.shouldMaskParked(cornerRadius: launch.cornerRadius)
         LoomLayerTransaction.still {
-            parked.frame = overlay.convert(launch.snapshotFrame ?? launch.frame, from: nil)
+            parked.frame = overlay.convert(LoomPresentationHostPlan.parkedFrame(snapshotFrame: launch.snapshotFrame, launchFrame: launch.frame), from: nil)
             layer.addSublayer(parked)
         }
         return parked
@@ -140,7 +140,7 @@ enum LoomFlightStandIns {
         let until: CFTimeInterval
     }
 
-    static let fadeKey = "loom.flight.standIn"
+    static let fadeKey = LoomPresentationHostPlan.standInFadeKey
     static var entries: [Entry] = []
     static var polling = false
 
@@ -156,13 +156,13 @@ enum LoomFlightStandIns {
                 entry.poster?.removeFromSuperlayer()
                 return true
             }
-            guard now >= entry.until || hasVisiblePixels(image.contents) else { return false }
+            guard LoomPresentationHostPlan.shouldFadeStandIn(now: now, until: entry.until, hasVisiblePixels: hasVisiblePixels(image.contents)) else { return false }
             fade(poster)
             return true
         }
         guard !entries.isEmpty, !polling else { return }
         polling = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + LoomPresentationHostPlan.standInPollInterval) {
             polling = false
             check()
         }
@@ -176,7 +176,7 @@ enum LoomFlightStandIns {
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 1
         fade.toValue = 0
-        fade.duration = 0.1
+        fade.duration = LoomPresentationHostPlan.standInFadeDuration
         fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         poster.add(fade, forKey: fadeKey)
         CATransaction.commit()
