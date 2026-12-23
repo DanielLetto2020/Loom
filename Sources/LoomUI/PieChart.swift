@@ -450,12 +450,17 @@ final class PieChartLayer: LoomLayer {
     }
 
     static func simulate(_ sel0: [CGFloat], _ rad0: [CGFloat], selected: Int?) -> ([CGFloat], [CGFloat], Int) {
-        let result = LoomPieChartSimulation.simulate(sel0.map(Double.init), rad0.map(Double.init), selected: selected, step: Double(hoverStep))
-        return (result.selection.map(CGFloat.init), result.radius.map(CGFloat.init), result.count)
+        let initialSel: [Double] = sel0.map { Double($0) }
+        let initialRad: [Double] = rad0.map { Double($0) }
+        let stepValue: Double = Double(hoverStep)
+        let result = LoomPieChartSimulation.simulate(initialSel, initialRad, selected: selected, step: stepValue)
+        let outSel: [CGFloat] = result.selection.map { CGFloat($0) }
+        let outRad: [CGFloat] = result.radius.map { CGFloat($0) }
+        return (outSel, outRad, result.count)
     }
 
     func item(at point: CGPoint) -> Item? {
-        let slices = model.items.compactMap { item -> LoomPieChartSimulation.SliceRange? in
+        let slices: [LoomPieChartSimulation.SliceRange] = model.items.compactMap { item in
             guard let slice = sections[item.id]?.key else { return nil }
             return LoomPieChartSimulation.SliceRange(id: item.id, start: Double(slice.start), end: Double(slice.end))
         }
