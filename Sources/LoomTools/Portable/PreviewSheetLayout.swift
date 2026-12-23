@@ -16,7 +16,9 @@ struct PreviewSheetLayout {
     private let tiles: [Pixels]
 
     init?(_ tiles: [Pixels]) {
-        guard let widest = tiles.map(\.width).max(), let tallest = tiles.map(\.height).max() else { return nil }
+        guard tiles.allSatisfy({ $0.width > 0 && $0.height > 0 }),
+              let widest = tiles.map(\.width).max(),
+              let tallest = tiles.map(\.height).max() else { return nil }
         self.tiles = tiles
         columns = tiles.count == 4 ? 2 : min(3, tiles.count)
         cell = Pixels(width: max(290, min(520, widest)), height: min(760, tallest))

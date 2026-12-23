@@ -11,6 +11,9 @@ final class PreviewSheetLayoutTests: XCTestCase {
 
     func testTheGridHasUpToThreeColumnsAndFourTilesMakeASquare() throws {
         XCTAssertNil(PreviewSheetLayout([]))
+        XCTAssertNil(PreviewSheetLayout([Pixels(width: 0, height: 100)]))
+        XCTAssertNil(PreviewSheetLayout([Pixels(width: 100, height: 0)]))
+        XCTAssertNil(PreviewSheetLayout([Pixels(width: -10, height: 100)]))
         for (count, columns, rows) in [(1, 1, 1), (2, 2, 1), (3, 3, 1), (4, 2, 2), (5, 3, 2), (6, 3, 2), (7, 3, 3), (12, 3, 4)] {
             let sheet = try layout(count)
             XCTAssertEqual(sheet.width, columns * 416 + 16, "\(count)")
