@@ -11,10 +11,15 @@ struct LoomGlassStretch: Equatable {
 }
 
 enum LoomGlassTouchPlan {
+    private static func field(_ v: Value, _ name: String) -> Value? {
+        if case let .record(r) = v { return r[name] }
+        return nil
+    }
+
     static func isInteractive(_ e: Element) -> Bool {
         let v = e.style.backdrop
-        guard LoomSurfaceValues.field(v, "material")?.text == "glass" else { return false }
-        return LoomSurfaceValues.field(v, "interactive")?.isTruthy ?? false
+        guard field(v, "material")?.text == "glass" else { return false }
+        return field(v, "interactive")?.isTruthy ?? false
     }
 
     static func target(_ e: Element) -> Element? {
@@ -28,7 +33,7 @@ enum LoomGlassTouchPlan {
 
     static func ancestorPressed(_ e: Element) -> Element? {
         for child in e.children {
-            if isInteractive(child), LoomSurfaceValues.field(child.style.backdrop, "ancestorPress")?.isTruthy == true { return child }
+            if isInteractive(child), field(child.style.backdrop, "ancestorPress")?.isTruthy == true { return child }
             if child.kind.isTransparent, let found = ancestorPressed(child) { return found }
         }
         return nil
