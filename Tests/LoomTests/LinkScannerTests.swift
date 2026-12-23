@@ -233,6 +233,12 @@ final class LinkScannerTests: XCTestCase {
         }
     }
 
+    func testSchemeFollowedOnlyByTrailingPunctuationIsNotLinked() {
+        for text in ["https://…", "https://’", "https://[", "https://[[.", "http://…,", "tg://["] {
+            XCTAssertEqual(scanned(text), [], text)
+        }
+    }
+
     func testRangesCountUTF16Units() {
         let text = "👍🏽 привет https://example.com/a и example.org"
         let ranges = LoomLinkScanner.ranges(in: Array(text.utf16))
