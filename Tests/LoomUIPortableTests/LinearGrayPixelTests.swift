@@ -56,5 +56,12 @@ final class LinearGrayPixelTests: XCTestCase {
         XCTAssertEqual(gray.pixels, [65, 65, 65, 128, 1, 2, 3, 4, 220, 220, 220, 255, 5, 6, 7, 8])
         XCTAssertEqual(image.pixels, input)
     }
+
+    func testPortableImageRejectsOverflowingDimensions() {
+        XCTAssertNil(LoomPixelImage(width: Int.max, height: 1, bytesPerRow: 4, pixels: [0, 0, 0, 0]))
+        XCTAssertNil(LoomPixelImage(width: 1, height: Int.max, bytesPerRow: 4, pixels: [0, 0, 0, 0]))
+        XCTAssertNil(LoomPixelImage(width: 1, height: 2, bytesPerRow: 0, pixels: [0, 0, 0, 0]))
+        XCTAssertNil(LoomPixelImage(width: 1, height: 2, bytesPerRow: -4, pixels: [0, 0, 0, 0]))
+    }
     #endif
 }

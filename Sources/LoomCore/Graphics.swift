@@ -47,7 +47,7 @@ public final class LoomPixelImage {
     public let pixels: [UInt8]
 
     public init?(width: Int, height: Int, bytesPerRow: Int, pixels: [UInt8]) {
-        guard width > 0, height > 0, bytesPerRow >= width * 4, pixels.count >= bytesPerRow * height else { return nil }
+        guard width > 0, height > 0, bytesPerRow / 4 >= width, pixels.count / bytesPerRow >= height else { return nil }
         self.width = width
         self.height = height
         self.bytesPerRow = bytesPerRow
