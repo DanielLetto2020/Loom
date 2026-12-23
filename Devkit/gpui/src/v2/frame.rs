@@ -65,19 +65,56 @@ fn last_filled(row: &[[u8; 4]]) -> Option<usize> {
 impl Kept {
     fn of(w: usize, h: usize, stride: usize, bgra: &[u8]) -> Option<Self> {
         let rows = || bgra.chunks_exact(stride).map(|bytes| bytes[..w * 4].as_chunks::<4>().0);
-        let top = rows().position(|row| first_filled(row).is_some())?;
-        let bottom = h - rows().rev().position(|row| first_filled(row).is_some())?;
-        let (mut left, mut right) = (w, 0);
-        for row in rows().take(bottom).skip(top) {
-            left = first_filled(&row[..left]).unwrap_or(left);
-            right += last_filled(&row[right..]).map_or(0, |last| last + 1);
+        let (top, top_row, top_left) = rows()
+            .enumerate()
+            .find_map(|(y, row)| first_filled(row).map(|x| (y, row, x)))?;
+        let (rev_idx, bottom_row, bottom_left) = rows()
+            .rev()
+            .enumerate()
+            .find_map(|(i, row)| first_filled(row).map(|x| (i, row, x)))?;
+        let bottom = h - rev_idx;
+        let mut left = top_left.min(bottom_left);
+        let mut right = top_left + last_filled(&top_row[top_left..]).map_or(1, |last| last + 1);
+        if bottom - 1 > top && right < w {
+            right += last_filled(&bottom_row[right..]).map_or(0, |last| last + 1);
         }
-        let kept = Self {
+        let y = top.saturating_sub(1)..(bottom + 1).min(h);
+        let y_len = y.len();
+        let fits = |l: usize, r: usize| {
+            ((r + 1).min(w) - l.saturating_sub(1)) * y_len * 8 <= w * h * 7
+        };
+        if !fits(left, right) {
+            return None;
+        }
+        if bottom - 1 > top + 1 {
+            let inner = top + 1..bottom - 1;
+            let mid = inner.start + inner.len() / 2;
+            let scan = |row: &[[u8; 4]], left: &mut usize, right: &mut usize| -> bool {
+                let old = (*left, *right);
+                if *left > 0 {
+                    *left = first_filled(&row[..*left]).unwrap_or(*left);
+                }
+                if *right < w {
+                    *right += last_filled(&row[*right..]).map_or(0, |last| last + 1);
+                }
+                (*left, *right) == old || fits(*left, *right)
+            };
+            if let Some(mid_row) = rows().nth(mid)
+                && !scan(mid_row, &mut left, &mut right)
+            {
+                return None;
+            }
+            for (idx, row) in rows().enumerate().take(inner.end).skip(inner.start) {
+                if idx != mid && !scan(row, &mut left, &mut right) {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
             full: [w, h],
             x: left.saturating_sub(1)..(right + 1).min(w),
-            y: top.saturating_sub(1)..(bottom + 1).min(h),
-        };
-        (kept.x.len() * kept.y.len() * 8 <= w * h * 7).then_some(kept)
+            y,
+        })
     }
 }
 
