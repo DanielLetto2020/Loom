@@ -106,6 +106,12 @@ final class GPUIAnimationTrackTests: XCTestCase {
         XCTAssertEqual(critical(0.5), 1 - 1.5 * exp(-1.0), accuracy: 1e-12)
         XCTAssertNil(Tracks.Spring(mass: 1, stiffness: 4, damping: 5, velocity: 0))
         XCTAssertNil(Tracks.Spring(mass: 0, stiffness: 4, damping: 1, velocity: 0))
+        XCTAssertNil(Tracks.Spring(mass: 1, stiffness: 4, damping: -4, velocity: 0))
+        XCTAssertNil(Tracks.Spring(mass: 1, stiffness: 4, damping: -5, velocity: 0))
+        XCTAssertNil(Tracks.Spring(mass: .infinity, stiffness: 4, damping: 1, velocity: 0))
+        XCTAssertNil(Tracks.Spring(mass: 1, stiffness: .infinity, damping: 1, velocity: 0))
+        XCTAssertNil(Tracks.Spring(mass: 1, stiffness: 4, damping: .nan, velocity: 0))
+        XCTAssertNil(Tracks.Spring(mass: 1, stiffness: 4, damping: 1, velocity: .nan))
     }
 }
 #endif

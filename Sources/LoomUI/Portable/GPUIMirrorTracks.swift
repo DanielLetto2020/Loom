@@ -167,11 +167,14 @@ struct GPUILayerTracks {
         let velocity: Double
 
         init?(mass: Double, stiffness: Double, damping: Double, velocity: Double) {
-            guard mass > 0, stiffness > 0 else { return nil }
+            guard mass.isFinite, mass > 0, stiffness.isFinite, stiffness > 0,
+                  damping.isFinite, damping >= 0, velocity.isFinite else { return nil }
+            let scale = (stiffness * mass).squareRoot()
+            guard scale.isFinite, scale > 0 else { return nil }
             frequency = (stiffness / mass).squareRoot()
-            self.damping = damping / (2 * (stiffness * mass).squareRoot())
+            self.damping = damping / (2 * scale)
             self.velocity = velocity
-            guard self.damping <= 1 else { return nil }
+            guard frequency.isFinite, frequency > 0, self.damping.isFinite, self.damping <= 1 else { return nil }
         }
 
         func callAsFunction(_ time: Double) -> Double {
