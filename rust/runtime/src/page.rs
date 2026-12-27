@@ -673,6 +673,22 @@ impl<'doc> Page<'doc> {
             .is_some_and(|state| state.view.hides_native(instance, |_| true)))
     }
 
+    pub fn cursor_at(&mut self, point: Point, button_pointer: bool) -> Result<Option<&str>> {
+        self.sync_controls()?;
+        Ok(self
+            .interaction
+            .as_mut()
+            .and_then(|state| state.view.cursor_at(point, button_pointer)))
+    }
+
+    pub fn cursor_kind_at(&mut self, point: Point, button_pointer: bool) -> Result<Option<u32>> {
+        self.sync_controls()?;
+        Ok(self
+            .interaction
+            .as_mut()
+            .and_then(|state| state.view.cursor_kind_at(point, button_pointer)))
+    }
+
     fn sync_controls(&mut self) -> Result<()> {
         let interaction = self.interaction.get_or_insert_with(Box::default);
         if interaction.revision != self.revision || !self.layout.tilts.is_empty() {
