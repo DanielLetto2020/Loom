@@ -3620,3 +3620,172 @@ HStack(spacing: 0) {
     let changes = tap_at(&mut page, 75., 10.);
     assert!(!changes.is_empty(), "expected projected tap at x=75 to hit tilted button");
 }
+
+#[test]
+fn hit_through_routes_clicks_and_native_cover_without_blocking_loom_taps() {
+    use loom_runtime::{
+        controls::{Point, actions::Tap, batch::{Input, TimedInput}},
+        page::{Page, Surface},
+    };
+    let source = r##"
+state pass = true
+state text = ""
+state taps = 0
+ZStack(alignment: .topLeading) {
+    ZStack(alignment: .topLeading) {
+        Rect().fill("#ff0000").frame(width: 80, height: 80)
+        Button("Hit") { taps = taps + 1 }.frame(width: 40, height: 40)
+    }.frame(width: 80, height: 80).aboveNatives().hitThrough(pass)
+    TextField("Name", text: $text).frame(width: 80, height: 30)
+}.frame(width: 100, height: 100)
+"##;
+    let bytes = compiled(source);
+    let surface = Surface {
+        viewport: Size { width: 100., height: 100. },
+        now: 0.,
+        ..Surface::default()
+    };
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Room).unwrap();
+    let field = page
+        .snapshot()
+        .unwrap()
+        .session
+        .instances()
+        .iter()
+        .position(|item| item.kind == loom_runtime::layout::tree::Kind::TextField as u8)
+        .unwrap() as u32;
+    let point = Point { x: 20., y: 20. };
+    let below_field = Point { x: 20., y: 50. };
+
+    assert!(!page.takes_click(below_field, false).unwrap());
+    assert!(page.takes_click(point, false).unwrap());
+    assert!(!page.foreground_hit(point).unwrap());
+    assert!(!page.foreground_hit(below_field).unwrap());
+    assert!(!page.hides_native(field).unwrap());
+
+    let inputs = [
+        TimedInput { time: 0.01, event: Input::Press { point } },
+        TimedInput {
+            time: 0.02,
+            event: Input::Release { point, window_local: None, cancelled: false },
+        },
+    ];
+    let changes = page
+        .step_inputs(&[], &inputs, surface, &mut Room, |_, local, _| Tap {
+            local: local.unwrap_or_default(),
+            window: point,
+            modifiers: 0,
+        })
+        .unwrap()
+        .1
+        .to_vec();
+    assert!(!changes.is_empty(), "hitThrough must not block Loom onTap");
+
+    let solid = r##"
+state text = ""
+ZStack(alignment: .topLeading) {
+    ZStack(alignment: .topLeading) {
+        Rect().fill("#ff0000").frame(width: 80, height: 80)
+    }.frame(width: 80, height: 80).aboveNatives()
+    TextField("Name", text: $text).frame(width: 80, height: 30)
+}.frame(width: 100, height: 100)
+"##;
+    let bytes = compiled(solid);
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Room).unwrap();
+    let field = page
+        .snapshot()
+        .unwrap()
+        .session
+        .instances()
+        .iter()
+        .position(|item| item.kind == loom_runtime::layout::tree::Kind::TextField as u8)
+        .unwrap() as u32;
+    assert!(page.takes_click(below_field, false).unwrap());
+    assert!(page.foreground_hit(point).unwrap());
+    assert!(page.hides_native(field).unwrap());
+}
+
+#[test]
+fn hit_through_dynamic_toggle_updates_click_and_foreground_routing() {
+    use loom_runtime::{
+        controls::{Point, actions::Tap, batch::{Input, TimedInput}},
+        page::{Page, Surface},
+    };
+    let source = r##"
+state pass = true
+ZStack(alignment: .topLeading) {
+    ZStack(alignment: .topLeading) {
+        Rect().fill("#00ff00").frame(width: 60, height: 60)
+    }.frame(width: 60, height: 60).aboveNatives().hitThrough(pass)
+    Button("Toggle") { pass = !pass }.frame(width: 40, height: 20).offset(y: 70)
+}.frame(width: 100, height: 100)
+"##;
+    let bytes = compiled(source);
+    let surface = Surface {
+        viewport: Size { width: 100., height: 100. },
+        now: 0.,
+        ..Surface::default()
+    };
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Room).unwrap();
+    let overlay = Point { x: 20., y: 20. };
+    let toggle = Point { x: 20., y: 80. };
+
+    assert!(!page.takes_click(overlay, false).unwrap());
+    assert!(!page.foreground_hit(overlay).unwrap());
+
+    let inputs = [
+        TimedInput { time: 0.01, event: Input::Press { point: toggle } },
+        TimedInput {
+            time: 0.02,
+            event: Input::Release { point: toggle, window_local: None, cancelled: false },
+        },
+    ];
+    let _ = page
+        .step_inputs(&[], &inputs, surface, &mut Room, |_, local, _| Tap {
+            local: local.unwrap_or_default(),
+            window: toggle,
+            modifiers: 0,
+        })
+        .unwrap();
+
+    assert!(page.takes_click(overlay, false).unwrap());
+    assert!(page.foreground_hit(overlay).unwrap());
+}
+
+#[test]
+fn unpainted_raised_stack_and_spacer_do_not_block_or_hide_natives() {
+    use loom_runtime::{
+        controls::Point,
+        page::{Page, Surface},
+    };
+    let source = r##"
+state text = ""
+ZStack(alignment: .topLeading) {
+    ZStack(alignment: .topLeading) {
+        Spacer().frame(width: 80, height: 80)
+    }.frame(width: 80, height: 80).aboveNatives()
+    TextField("Name", text: $text).frame(width: 80, height: 30)
+}.frame(width: 100, height: 100)
+"##;
+    let bytes = compiled(source);
+    let surface = Surface {
+        viewport: Size { width: 100., height: 100. },
+        now: 0.,
+        ..Surface::default()
+    };
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Room).unwrap();
+    let field = page
+        .snapshot()
+        .unwrap()
+        .session
+        .instances()
+        .iter()
+        .position(|item| item.kind == loom_runtime::layout::tree::Kind::TextField as u8)
+        .unwrap() as u32;
+    let point = Point { x: 20., y: 20. };
+    let below_field = Point { x: 20., y: 50. };
+
+    assert!(!page.takes_click(below_field, false).unwrap());
+    assert!(!page.foreground_hit(point).unwrap());
+    assert!(!page.hides_native(field).unwrap());
+}
