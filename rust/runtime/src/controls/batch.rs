@@ -50,6 +50,7 @@ pub struct Target {
     pub on_drop_hover: bool,
     pub is_media: bool,
     pub is_color_picker: bool,
+    pub tooltip: Option<u32>,
     pub drag_threshold: Option<f64>,
     pub yields_to_controls: bool,
     pub is_scroll_control: bool,
