@@ -304,7 +304,7 @@ public final class HostWebPage: LinuxWebPage {
 
     public func load(_ request: PlatformWebRequest) {
         dismissOptions()
-        if !send("load", ["url": request.url.absoluteString, "cached": request.prefersCache, "referrer": request.referrer ?? ""]) { HostMainQueue.async { [weak self] in self?.client?.receive(.crashed) } }
+        if !send("load", ["url": request.url.absoluteString, "cached": request.prefersCache, "referrer": request.referrer ?? ""]) { HostMainQueue.async { [weak self] in self?.end() } }
     }
 
     public func reload() { dismissOptions(); send("reload") }
