@@ -313,3 +313,35 @@ fn the_ring_turns_once_until_it_stops_and_again_when_its_layer_lost_the_turn() {
     assert_eq!(state.shown(), None);
     assert_eq!(state.change(None, true), SpinChange::Keep);
 }
+
+#[test]
+fn changing_scale_recomputes_the_cached_flow_measure() {
+    let mut model = RadialProgress::default();
+    model.diameter = 41.0;
+    model.scale = 1.0;
+    let first = model.flow();
+    assert_eq!(first, FlowMeasure::new(41.0, Point { x: 20.5, y: 20.0 }, model.ring_radius()));
+
+    model.scale = 2.0;
+    let expected = FlowMeasure::new(41.0, model.ring_center(), model.ring_radius());
+    assert_ne!(first, expected);
+    assert_eq!(model.flow(), expected);
+
+    model.scale = 1.0;
+    let mut restored = RadialProgress::from_numbers(&model.numbers()).unwrap();
+    restored.scale = 1.0;
+    assert_eq!(restored.flow(), first);
+    restored.scale = 2.0;
+    assert_eq!(restored.flow(), expected);
+
+    let mut animated = RadialProgress::default();
+    animated.diameter = 41.0;
+    animated.scale = 1.0;
+    animated.set(state(Glyph::Remote, 0.0), false, 0.0, false);
+    animated.set(state(Glyph::Fetching, 0.4), true, 1.0, false);
+    animated.set(state(Glyph::Remote, 0.0), false, 2.0, false);
+    animated.scale = 2.0;
+    animated.set(state(Glyph::Fetching, 0.4), true, 3.0, false);
+    let spin = Spin::new(&animated.frames(3.0)).unwrap();
+    assert_near(spin.from, expected.entry_angle + FRAC_PI_2, 1e-9);
+}
