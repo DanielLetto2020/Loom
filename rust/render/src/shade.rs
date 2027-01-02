@@ -1848,6 +1848,12 @@ impl BuiltinShade<'_> {
         let mut total = 0.;
         let mut min_dy = isize::MAX;
         let mut max_dy = isize::MIN;
+        let mut min_dx = isize::MAX;
+        let mut max_dx = isize::MIN;
+        let mut rays_ok = radius.is_finite()
+            && strength.is_finite()
+            && strength >= 0.
+            && light.iter().all(|v| v.is_finite() && (0. ..=1.).contains(v));
         for ring in 1..=RINGS {
             let (reach, weight) = (radius * ring as f32 / RINGS as f32, 1. - (ring - 1) as f32 * 0.3);
             for ray in 0..RAYS {
@@ -1859,7 +1865,35 @@ impl BuiltinShade<'_> {
                 let w10 = across * (1. - down) * weight;
                 let w01 = (1. - across) * down * weight;
                 let w11 = across * down * weight;
+                if !(x.is_finite()
+                    && y.is_finite()
+                    && x.abs() <= 4096.
+                    && y.abs() <= 4096.
+                    && w00.is_finite()
+                    && w10.is_finite()
+                    && w01.is_finite()
+                    && w11.is_finite()
+                    && w00 >= 0.
+                    && w10 >= 0.
+                    && w01 >= 0.
+                    && w11 >= 0.
+                    && w00 <= 1.
+                    && w10 <= 1.
+                    && w01 <= 1.
+                    && w11 <= 1.)
+                {
+                    rays_ok = false;
+                }
+                let dx = left as isize;
                 let dy = top as isize;
+                if w00 != 0. || w01 != 0. {
+                    min_dx = min_dx.min(dx);
+                    max_dx = max_dx.max(dx);
+                }
+                if w10 != 0. || w11 != 0. {
+                    min_dx = min_dx.min(dx + 1);
+                    max_dx = max_dx.max(dx + 1);
+                }
                 if w00 != 0. || w10 != 0. {
                     min_dy = min_dy.min(dy);
                     max_dy = max_dy.max(dy);
@@ -1868,8 +1902,376 @@ impl BuiltinShade<'_> {
                     min_dy = min_dy.min(dy + 1);
                     max_dy = max_dy.max(dy + 1);
                 }
-                rays.push(RayTap { dx: left as isize, dy, w00, w10, w01, w11 });
+                rays.push(RayTap { dx, dy, w00, w10, w01, w11 });
                 total += weight;
+            }
+        }
+        if rays_ok && total.is_finite() && total > 0. && min_dx <= max_dx && min_dy <= max_dy {
+            let is_zero_light = strength == 0. || (light[0] == 0. && light[1] == 0. && light[2] == 0. && light[3] == 0.);
+            if is_zero_light {
+                let mut out = vec![0u8; content.pixels.len() * 4];
+                for (dst_p, &[r, g, b, a]) in out.as_chunks_mut::<4>().0.iter_mut().zip(content.pixels) {
+                    *dst_p = [r.min(a), g.min(a), b.min(a), a];
+                }
+                return out;
+            }
+            if max_dx - min_dx <= 512 && max_dy - min_dy <= 512 {
+                let mut raw_taps: Vec<(isize, isize, f32)> = Vec::with_capacity(RINGS * RAYS * 4);
+                let mut raw_count = 0usize;
+                for &ray in &rays {
+                    for (dy, dx, w) in [
+                        (ray.dy, ray.dx, ray.w00),
+                        (ray.dy, ray.dx + 1, ray.w10),
+                        (ray.dy + 1, ray.dx, ray.w01),
+                        (ray.dy + 1, ray.dx + 1, ray.w11),
+                    ] {
+                        if w == 0. {
+                            continue;
+                        }
+                        raw_count += 1;
+                        raw_taps.push((dy, dx, w));
+                    }
+                }
+                if !raw_taps.is_empty() {
+                    let cols = content.columns;
+                    let rows = content.rows;
+                    let pad_l = (-min_dx).max(0) as usize;
+                    let pad_r = max_dx.max(0) as usize;
+                    let stride = cols.saturating_add(pad_l).saturating_add(pad_r);
+                    let ring_h = (max_dy - min_dy + 1) as usize;
+                    if stride <= cols.saturating_add(512) && ring_h.saturating_mul(stride) <= 2_000_000 {
+                        raw_taps.sort_unstable_by_key(|&(dy, dx, _)| (dy, dx));
+                        let mut merged: Vec<(isize, isize, f64)> = Vec::with_capacity(raw_taps.len());
+                        for (dy, dx, w) in raw_taps {
+                            if let Some(last) = merged.last_mut() && last.0 == dy && last.1 == dx {
+                                last.2 += f64::from(w);
+                            } else {
+                                merged.push((dy, dx, f64::from(w)));
+                            }
+                        }
+                        let pad_l_i = pad_l as isize;
+                        let mut taps: Vec<(usize, f32)> = Vec::with_capacity(merged.len());
+                        let mut row_groups: Vec<(isize, usize, usize)> = Vec::new();
+                        let mut rel_pos = 0.0f64;
+                        let mut rel_neg = 0.0f64;
+                        let mut merged_count = 0usize;
+                        let mut merged_ok = true;
+                        for (dy, dx, w_f64) in merged {
+                            let wm = w_f64 as f32;
+                            if !wm.is_finite() || wm <= 0. {
+                                merged_ok = false;
+                                break;
+                            }
+                            let diff = w_f64 - f64::from(wm);
+                            if diff > 0. {
+                                rel_pos = rel_pos.max(diff / w_f64);
+                            } else if diff < 0. {
+                                rel_neg = rel_neg.max((-diff) / w_f64);
+                            }
+                            let rel_x = (pad_l_i + dx) as usize;
+                            merged_count += 1;
+                            if let Some(last_g) = row_groups.last_mut() && last_g.0 == dy {
+                                taps.push((rel_x, wm));
+                                last_g.2 = taps.len();
+                            } else {
+                                let start = taps.len();
+                                taps.push((rel_x, wm));
+                                row_groups.push((dy, start, start + 1));
+                            }
+                        }
+                        if merged_ok && merged_count > 0 {
+                        let u = f64::from(f32::EPSILON) * 0.5;
+                        let m = raw_count as f64 + 1.0;
+                        let k_cnt = merged_count as f64 + 1.0;
+                        let gamma_m = (m * u) / (1.0 - m * u);
+                        let gamma_k = (k_cnt * u) / (1.0 - k_cnt * u);
+                        let ratio_lo = (1.0 - gamma_m) / ((1.0 + gamma_k) * (1.0 + rel_neg));
+                        let ratio_hi = (1.0 + gamma_m) / ((1.0 - gamma_k) * (1.0 - rel_pos));
+                        let k_f = f64::from(strength) * 1.5 / f64::from(total);
+                        let s_lo = (k_f * ratio_lo * (1.0 - 2.0e-6)) as f32;
+                        let s_hi = (k_f * ratio_hi * (1.0 + 2.0e-6)) as f32;
+                        let e_pad = ((m + k_cnt) * f64::from(f32::MIN_POSITIVE) * k_f + 1.0e-5) as f32;
+                        let sat_sq = if s_lo > 0. {
+                            ((255.0 + f64::from(e_pad)) / f64::from(s_lo) * (1.0 + 1.0e-5)) as f32
+                        } else {
+                            f32::INFINITY
+                        };
+                        let rows_i = rows as isize;
+                        let cols_i = cols as isize;
+                        let ring_h_i = ring_h as isize;
+                        let work = content.pixels.len().saturating_mul(merged_count.max(1));
+                        let n_workers = par_workers(work, rows, 500_000, 1_500_000).min(10);
+                        let band = if n_workers < 2 {
+                            rows.max(1)
+                        } else {
+                            rows.div_ceil(n_workers).max(32)
+                        };
+                        let mut out = vec![0u8; content.pixels.len() * 4];
+                        let dst = out.as_chunks_mut::<4>().0;
+                        let ref_pixel = |y: usize, x: usize| -> f32 {
+                            let yi = y as isize;
+                            let xi = x as isize;
+                            let mut sum = 0.0f32;
+                            for &ray in &rays {
+                                let y0 = yi + ray.dy;
+                                if y0 >= 0 && y0 < rows_i {
+                                    let row = &content.pixels[y0 as usize * cols..y0 as usize * cols + cols];
+                                    if ray.w00 != 0. {
+                                        let sx = xi + ray.dx;
+                                        if sx >= 0 && sx < cols_i {
+                                            sum += f32::from(row[sx as usize][3]) * ray.w00;
+                                        }
+                                    }
+                                    if ray.w10 != 0. {
+                                        let sx = xi + ray.dx + 1;
+                                        if sx >= 0 && sx < cols_i {
+                                            sum += f32::from(row[sx as usize][3]) * ray.w10;
+                                        }
+                                    }
+                                }
+                                let y1 = y0 + 1;
+                                if y1 >= 0 && y1 < rows_i {
+                                    let row = &content.pixels[y1 as usize * cols..y1 as usize * cols + cols];
+                                    if ray.w01 != 0. {
+                                        let sx = xi + ray.dx;
+                                        if sx >= 0 && sx < cols_i {
+                                            sum += f32::from(row[sx as usize][3]) * ray.w01;
+                                        }
+                                    }
+                                    if ray.w11 != 0. {
+                                        let sx = xi + ray.dx + 1;
+                                        if sx >= 0 && sx < cols_i {
+                                            sum += f32::from(row[sx as usize][3]) * ray.w11;
+                                        }
+                                    }
+                                }
+                            }
+                            sum
+                        };
+                        struct Slab {
+                            data: Vec<f32>,
+                            row_y: Vec<isize>,
+                            row_span: Vec<Option<(usize, usize)>>,
+                            flat_taps: Vec<(usize, f32)>,
+                            near: Vec<f32>,
+                        }
+                        let tap_cap = taps.len();
+                        par_strips_with(
+                            dst.chunks_mut(band * cols).zip(content.pixels.chunks(band * cols)).enumerate(),
+                            n_workers,
+                            || Slab {
+                                data: vec![0.0f32; ring_h * stride],
+                                row_y: vec![isize::MIN; ring_h],
+                                row_span: vec![None; ring_h],
+                                flat_taps: Vec::with_capacity(tap_cap),
+                                near: vec![0.0f32; cols],
+                            },
+                            |slab: &mut Slab, (bi, (out_chunk, src_chunk))| {
+                                let y0 = bi * band;
+                                for (ly, (out_row, src_row)) in out_chunk
+                                    .chunks_exact_mut(cols)
+                                    .zip(src_chunk.chunks_exact(cols))
+                                    .enumerate()
+                                {
+                                    let y = y0 + ly;
+                                    let yi = y as isize;
+                                    slab.flat_taps.clear();
+                                    let mut span_lo = cols;
+                                    let mut span_hi = 0usize;
+                                    for &(dy, start, end) in &row_groups {
+                                        let sy = yi + dy;
+                                        if sy < 0 || sy >= rows_i {
+                                            continue;
+                                        }
+                                        let slot = sy.rem_euclid(ring_h_i) as usize;
+                                        if slab.row_y[slot] != sy {
+                                            slab.row_y[slot] = sy;
+                                            let srow = &content.pixels[sy as usize * cols..sy as usize * cols + cols];
+                                            if let Some(first) = srow.iter().position(|p| p[3] != 0) {
+                                                let last = srow.iter().rposition(|p| p[3] != 0).unwrap_or(first);
+                                                let base = slot * stride + pad_l;
+                                                slab.data[base..base + first].fill(0.);
+                                                for (dst_a, p) in slab.data[base + first..base + last + 1]
+                                                    .iter_mut()
+                                                    .zip(&srow[first..=last])
+                                                {
+                                                    *dst_a = f32::from(p[3]);
+                                                }
+                                                slab.data[base + last + 1..base + cols].fill(0.);
+                                                slab.row_span[slot] = Some((first, last));
+                                            } else {
+                                                slab.row_span[slot] = None;
+                                            }
+                                        }
+                                        if let Some((first, last)) = slab.row_span[slot] {
+                                            let row_off = slot * stride;
+                                            for &(rel_x, wm) in &taps[start..end] {
+                                                slab.flat_taps.push((row_off + rel_x, wm));
+                                            }
+                                            span_lo = span_lo.min(first);
+                                            span_hi = span_hi.max(last);
+                                        }
+                                    }
+                                    if slab.flat_taps.is_empty() {
+                                        for (dst_p, &[r, g, b, a]) in out_row.iter_mut().zip(src_row) {
+                                            *dst_p = [r.min(a), g.min(a), b.min(a), a];
+                                        }
+                                        continue;
+                                    }
+                                    let active_x0 = (span_lo as isize - max_dx).max(0) as usize;
+                                    let active_x1 = ((span_hi as isize - min_dx + 1).max(0) as usize).min(cols);
+                                    for (dst_p, &[r, g, b, a]) in out_row[..active_x0].iter_mut().zip(&src_row[..active_x0]) {
+                                        *dst_p = [r.min(a), g.min(a), b.min(a), a];
+                                    }
+                                    for (dst_p, &[r, g, b, a]) in out_row[active_x1..].iter_mut().zip(&src_row[active_x1..]) {
+                                        *dst_p = [r.min(a), g.min(a), b.min(a), a];
+                                    }
+                                    if active_x0 >= active_x1 {
+                                        continue;
+                                    }
+                                    let data = &slab.data;
+                                    let flat = &slab.flat_taps;
+                                    let mut cur = active_x0;
+                                    while cur < active_x1 {
+                                        let mut rx0 = cur;
+                                        while rx0 < active_x1 && src_row[rx0][3] == 255 {
+                                            rx0 += 1;
+                                        }
+                                        if rx0 > cur {
+                                            out_row[cur..rx0].copy_from_slice(&src_row[cur..rx0]);
+                                        }
+                                        if rx0 >= active_x1 {
+                                            break;
+                                        }
+                                        let mut rx1 = rx0 + 1;
+                                        let mut op_run = 0usize;
+                                        while rx1 < active_x1 {
+                                            if src_row[rx1][3] == 255 {
+                                                op_run += 1;
+                                                if op_run == 16 {
+                                                    rx1 -= 15;
+                                                    break;
+                                                }
+                                            } else {
+                                                op_run = 0;
+                                            }
+                                            rx1 += 1;
+                                        }
+                                        let rlen = rx1 - rx0;
+                                        let near_s = &mut slab.near[..rlen];
+                                        near_s.fill(0.);
+                                        let mut it8 = flat.chunks_exact(8);
+                                        for chunk in &mut it8 {
+                                            let (o0, w0) = chunk[0];
+                                            let (o1, w1) = chunk[1];
+                                            let (o2, w2) = chunk[2];
+                                            let (o3, w3) = chunk[3];
+                                            let (o4, w4) = chunk[4];
+                                            let (o5, w5) = chunk[5];
+                                            let (o6, w6) = chunk[6];
+                                            let (o7, w7) = chunk[7];
+                                            let s0 = &data[o0 + rx0..o0 + rx1];
+                                            let s1 = &data[o1 + rx0..o1 + rx1];
+                                            let s2 = &data[o2 + rx0..o2 + rx1];
+                                            let s3 = &data[o3 + rx0..o3 + rx1];
+                                            let s4 = &data[o4 + rx0..o4 + rx1];
+                                            let s5 = &data[o5 + rx0..o5 + rx1];
+                                            let s6 = &data[o6 + rx0..o6 + rx1];
+                                            let s7 = &data[o7 + rx0..o7 + rx1];
+                                            for (sum, (((&v0, &v1), (&v2, &v3)), ((&v4, &v5), (&v6, &v7)))) in near_s
+                                                .iter_mut()
+                                                .zip(
+                                                    s0.iter()
+                                                        .zip(s1)
+                                                        .zip(s2.iter().zip(s3))
+                                                        .zip(s4.iter().zip(s5).zip(s6.iter().zip(s7))),
+                                                )
+                                            {
+                                                let a = (v0 * w0 + v1 * w1) + (v2 * w2 + v3 * w3);
+                                                let b = (v4 * w4 + v5 * w5) + (v6 * w6 + v7 * w7);
+                                                *sum += a + b;
+                                            }
+                                        }
+                                        let mut it4 = it8.remainder().chunks_exact(4);
+                                        for chunk in &mut it4 {
+                                            let (o0, w0) = chunk[0];
+                                            let (o1, w1) = chunk[1];
+                                            let (o2, w2) = chunk[2];
+                                            let (o3, w3) = chunk[3];
+                                            let s0 = &data[o0 + rx0..o0 + rx1];
+                                            let s1 = &data[o1 + rx0..o1 + rx1];
+                                            let s2 = &data[o2 + rx0..o2 + rx1];
+                                            let s3 = &data[o3 + rx0..o3 + rx1];
+                                            for (sum, ((&v0, &v1), (&v2, &v3))) in near_s
+                                                .iter_mut()
+                                                .zip(s0.iter().zip(s1).zip(s2.iter().zip(s3)))
+                                            {
+                                                *sum += (v0 * w0 + v1 * w1) + (v2 * w2 + v3 * w3);
+                                            }
+                                        }
+                                        for &(o, w) in it4.remainder() {
+                                            let s = &data[o + rx0..o + rx1];
+                                            for (sum, &v) in near_s.iter_mut().zip(s) {
+                                                *sum += v * w;
+                                            }
+                                        }
+                                        let out_run = &mut out_row[rx0..rx1];
+                                        let src_run = &src_row[rx0..rx1];
+                                        for (i, (dst_p, (pixel, &sq))) in
+                                            out_run.iter_mut().zip(src_run.iter().zip(near_s.iter())).enumerate()
+                                        {
+                                            let [rb, gb, bb, ab] = *pixel;
+                                            if ab == 255 || sq == 0. {
+                                                *dst_p = [rb.min(ab), gb.min(ab), bb.min(ab), ab];
+                                                continue;
+                                            }
+                                            let oma = 1. - U8_NORM[usize::from(ab)];
+                                            if sq >= sat_sq {
+                                                let halo = 255. * oma;
+                                                let r = (f32::from(rb) + light[0] * halo + 0.5) as u8;
+                                                let g = (f32::from(gb) + light[1] * halo + 0.5) as u8;
+                                                let b = (f32::from(bb) + light[2] * halo + 0.5) as u8;
+                                                let a = (f32::from(ab) + light[3] * halo + 0.5) as u8;
+                                                *dst_p = [r.min(a), g.min(a), b.min(a), a];
+                                                continue;
+                                            }
+                                            let h0_lo = (sq * s_lo - e_pad).max(0.).min(255.);
+                                            let h0_hi = (sq * s_hi + e_pad).min(255.);
+                                            let halo_lo = h0_lo * oma;
+                                            let halo_hi = h0_hi * oma;
+                                            let pr = f32::from(rb);
+                                            let pg = f32::from(gb);
+                                            let pb = f32::from(bb);
+                                            let pa = f32::from(ab);
+                                            let ri = (pr + light[0] * halo_lo + 0.5) as u8;
+                                            let gi = (pg + light[1] * halo_lo + 0.5) as u8;
+                                            let bi = (pb + light[2] * halo_lo + 0.5) as u8;
+                                            let ai = (pa + light[3] * halo_lo + 0.5) as u8;
+                                            if ri == (pr + light[0] * halo_hi + 0.5) as u8
+                                                && gi == (pg + light[1] * halo_hi + 0.5) as u8
+                                                && bi == (pb + light[2] * halo_hi + 0.5) as u8
+                                                && ai == (pa + light[3] * halo_hi + 0.5) as u8
+                                            {
+                                                *dst_p = [ri.min(ai), gi.min(ai), bi.min(ai), ai];
+                                            } else {
+                                                let n = ref_pixel(y, rx0 + i);
+                                                let halo = (n / total * strength * 1.5).min(255.) * oma;
+                                                let r = (pr + light[0] * halo + 0.5) as u8;
+                                                let g = (pg + light[1] * halo + 0.5) as u8;
+                                                let b = (pb + light[2] * halo + 0.5) as u8;
+                                                let a = (pa + light[3] * halo + 0.5) as u8;
+                                                *dst_p = [r.min(a), g.min(a), b.min(a), a];
+                                            }
+                                        }
+                                        cur = rx1;
+                                    }
+                                }
+                            },
+                        );
+                        return out;
+                        }
+                    }
+                }
             }
         }
         let cols = content.columns;
@@ -3081,5 +3483,220 @@ mod tests {
             passes: &[],
         };
         assert_eq!(qa_shade.shimmer(&qa_content), baseline_shimmer(&qa_shade, &qa_content));
+    }
+
+    #[test]
+    fn glow_matches_reference_bit_for_bit() {
+        let glow_ref = |shade: &BuiltinShade<'_>, content: &Content<'_>| -> Vec<u8> {
+            let (light, radius, strength) = (
+                premultiplied(shade.arguments[0], WHITE),
+                shade.number(1, 6.).clamp(1., 24.),
+                shade.number(2, 0.8).clamp(0., 2.),
+            );
+            let mut rays = Vec::with_capacity(RINGS * RAYS);
+            let mut total = 0.0f32;
+            for ring in 1..=RINGS {
+                let (reach, weight) = (radius * ring as f32 / RINGS as f32, 1. - (ring - 1) as f32 * 0.3);
+                for ray in 0..RAYS {
+                    let (sin, cos) = ((ray as f32 + ring as f32 * 0.5) * TAU / RAYS as f32).sin_cos();
+                    let (x, y) = (cos * reach * content.density[0], sin * reach * content.density[1]);
+                    let (left, top) = (floor(x), floor(y));
+                    let (across, down) = (x - left, y - top);
+                    rays.push((
+                        left as isize,
+                        top as isize,
+                        (1. - across) * (1. - down) * weight,
+                        across * (1. - down) * weight,
+                        (1. - across) * down * weight,
+                        across * down * weight,
+                    ));
+                    total += weight;
+                }
+            }
+            let cols = content.columns;
+            let rows = content.rows;
+            let mut out = vec![0u8; content.pixels.len() * 4];
+            if content.pixels.iter().all(|p| p[3] == 0) {
+                return out;
+            }
+            let alpha = |y: isize, x: isize| -> f32 {
+                if y < 0 || x < 0 || y >= rows as isize || x >= cols as isize {
+                    0.
+                } else {
+                    f32::from(content.pixels[y as usize * cols + x as usize][3])
+                }
+            };
+            let row_spans: Vec<Option<(isize, isize)>> = content
+                .pixels
+                .chunks_exact(cols)
+                .map(|row| {
+                    let first = row.iter().position(|p| p[3] != 0)? as isize;
+                    let last = row.iter().rposition(|p| p[3] != 0).unwrap_or(first as usize) as isize;
+                    Some((first, last))
+                })
+                .collect();
+            for y in 0..rows {
+                let yi = y as isize;
+                let mut touched = false;
+                for &(dx, dy, w00, w10, w01, w11) in &rays {
+                    let check = |ry: isize, sx: isize, w: f32| -> bool {
+                        if w == 0. || ry < 0 || ry >= rows as isize {
+                            return false;
+                        }
+                        if let Some((f, l)) = row_spans[ry as usize] {
+                            let lo = f - sx;
+                            let hi = l - sx;
+                            hi >= 0 && lo < cols as isize
+                        } else {
+                            false
+                        }
+                    };
+                    touched |= check(yi + dy, dx, w00)
+                        || check(yi + dy, dx + 1, w10)
+                        || check(yi + dy + 1, dx, w01)
+                        || check(yi + dy + 1, dx + 1, w11);
+                }
+                if !touched {
+                    for x in 0..cols {
+                        let [r, g, b, a] = content.pixels[y * cols + x];
+                        let i = (y * cols + x) * 4;
+                        out[i..i + 4].copy_from_slice(&[r.min(a), g.min(a), b.min(a), a]);
+                    }
+                    continue;
+                }
+                for x in 0..cols {
+                    let xi = x as isize;
+                    let mut n = 0.0f32;
+                    for &(dx, dy, w00, w10, w01, w11) in &rays {
+                        let add = |n: &mut f32, ry: isize, sx: isize, w: f32| {
+                            if w == 0. || ry < 0 || ry >= rows as isize {
+                                return;
+                            }
+                            if let Some((f, l)) = row_spans[ry as usize] {
+                                let tx = xi + sx;
+                                if tx >= f && tx <= l {
+                                    *n += alpha(ry, tx) * w;
+                                }
+                            }
+                        };
+                        add(&mut n, yi + dy, dx, w00);
+                        add(&mut n, yi + dy, dx + 1, w10);
+                        add(&mut n, yi + dy + 1, dx, w01);
+                        add(&mut n, yi + dy + 1, dx + 1, w11);
+                    }
+                    let pixel = content.pixels[y * cols + x];
+                    let i = (y * cols + x) * 4;
+                    let halo = (n / total * strength * 1.5).min(255.) * (1. - f32::from(pixel[3]) / 255.);
+                    let r = (f32::from(pixel[0]) + light[0] * halo + 0.5) as u8;
+                    let g = (f32::from(pixel[1]) + light[1] * halo + 0.5) as u8;
+                    let b = (f32::from(pixel[2]) + light[2] * halo + 0.5) as u8;
+                    let a = (f32::from(pixel[3]) + light[3] * halo + 0.5) as u8;
+                    out[i..i + 4].copy_from_slice(&[r.min(a), g.min(a), b.min(a), a]);
+                }
+            }
+            out
+        };
+        let lights: &[[f32; 4]] = &[
+            [1., 1., 1., 1.],
+            [0., 0., 0., 0.],
+            [0., 0., 0., 1.],
+            [1., 0.7, 0.2, 0.9],
+            [0.33, 0.67, 0.91, 0.45],
+            [-0.0, -0.0, -0.0, 0.5],
+            [-0.5, 0.5, 1.5, 0.8],
+            [2., 2., 2., 1.],
+            [1e-20, 1e-20, 1e-20, 1e-20],
+            [f32::NAN, 0., 0., 1.],
+            [f32::INFINITY, 0., 0., 1.],
+        ];
+        let configs: &[(f32, f32, [f32; 2], [f32; 2])] = &[
+            (6., 0.8, [1., 1.], [0., 0.]),
+            (0., 0., [1., 1.], [0., 0.]),
+            (1., -0.0, [1., 1.], [-0., -0.]),
+            (2.5, 1e-30, [1.5, 2.0], [-100.5, 200.25]),
+            (12., 1.2, [2., 2.], [1e20, -1e20]),
+            (24., 2.0, [1., 1.], [0., 0.]),
+            (24., 5.0, [3., 1.], [0., 0.]),
+            (6., 0.001, [1e-6, 1e-6], [0., 0.]),
+            (6., 0.8, [1e-30, 1.], [0., 0.]),
+            (6., 0.8, [500., 500.], [0., 0.]),
+            (f32::NAN, 1., [1., 1.], [0., 0.]),
+            (6., f32::NAN, [1., 1.], [0., 0.]),
+            (f32::INFINITY, 1., [1., 1.], [0., 0.]),
+            (6., f32::INFINITY, [1., 1.], [0., 0.]),
+            (6., f32::NEG_INFINITY, [1., 1.], [0., 0.]),
+            (6., -1., [1., 1.], [0., 0.]),
+        ];
+        for &(w, h) in &[(1usize, 1usize), (1, 64), (64, 1), (3, 7), (31, 33), (63, 65), (65, 65), (129, 67)] {
+            for mode in 0..4 {
+                let mut pixels = Vec::with_capacity(w * h);
+                let mut s = 0x1234_5678_9abc_def0u64 ^ ((w as u64) << 32) ^ (h as u64) ^ (mode as u64 * 7);
+                let mut next_u8 = || -> u8 {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (s >> 24) as u8
+                };
+                for i in 0..w * h {
+                    let a = match mode {
+                        0 => 0,
+                        1 => 255,
+                        2 => if (i / w) == h / 2 && (i % w) == w / 2 { 255 } else if i % 7 == 0 { next_u8() } else { 0 },
+                        _ => next_u8(),
+                    };
+                    pixels.push([next_u8(), next_u8(), next_u8(), a]);
+                }
+                for (ci, &(radius, strength, density, origin)) in configs.iter().enumerate() {
+                    let content = Content {
+                        pixels: &pixels,
+                        columns: w,
+                        rows: h,
+                        origin,
+                        density,
+                    };
+                    let light = lights[ci % lights.len()];
+                    let shade = BuiltinShade {
+                        kind: Builtin::Glow,
+                        time: 0.,
+                        size: [w as f32 / density[0], h as f32 / density[1]],
+                        arguments: arguments(&[light, [radius, 0., 0., 0.], [strength, 0., 0., 0.]]),
+                        starts: &[],
+                        columns: 0,
+                        passes: &[],
+                    };
+                    let got = shade.draw_base(&content).unwrap();
+                    let expected = glow_ref(&shade, &content);
+                    assert_eq!(got, expected, "glow mismatch {w}x{h} mode={mode} ci={ci} r={radius} s={strength} d={density:?}");
+                }
+            }
+        }
+        let mut edge_pixels = vec![[0u8; 4]; 64 * 64];
+        for y in 0..64 {
+            for x in 0..64 {
+                let a = if (y + x) % 2 == 0 { 255 } else { ((y * 17 + x * 31) % 256) as u8 };
+                edge_pixels[y * 64 + x] = [255, 128, 0, a];
+            }
+        }
+        let edge_content = Content {
+            pixels: &edge_pixels,
+            columns: 64,
+            rows: 64,
+            origin: [0., 0.],
+            density: [1., 1.],
+        };
+        for &light in lights {
+            for &strength in &[0.0, 0.25, 0.5, 0.75, 0.8, 1.0, 1.5, 2.0] {
+                let shade = BuiltinShade {
+                    kind: Builtin::Glow,
+                    time: 0.,
+                    size: [64., 64.],
+                    arguments: arguments(&[light, [6., 0., 0., 0.], [strength, 0., 0., 0.]]),
+                    starts: &[],
+                    columns: 0,
+                    passes: &[],
+                };
+                assert_eq!(shade.draw_base(&edge_content).unwrap(), glow_ref(&shade, &edge_content));
+            }
+        }
     }
 }
