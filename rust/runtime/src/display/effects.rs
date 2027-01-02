@@ -648,7 +648,11 @@ fn gradient(fields: &Fields<'_>, theme: &mut Theme) -> Result<Option<Shades>> {
 }
 
 pub(super) fn in_order<Color>(stops: &mut [(f64, Color)]) {
-    stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    stops.sort_by(|a, b| {
+        a.0.is_nan()
+            .cmp(&b.0.is_nan())
+            .then_with(|| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+    });
 }
 
 fn surface_matrix(fields: &Fields<'_>) -> Result<Option<loom_motion::transforms::Matrix>> {
