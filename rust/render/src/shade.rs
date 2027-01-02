@@ -18,6 +18,15 @@ fn premultiplied([r, g, b, a]: Color, fallback: Color) -> Color {
 
 const WHITE: Color = [1.; 4];
 const CLEAR: Color = [0.; 4];
+const U8_INV255: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = i as f32 * (1.0_f32 / 255.0_f32);
+        i += 1;
+    }
+    t
+};
 const GRAY: [f32; 3] = [0.2126, 0.7152, 0.0722];
 const RINGS: usize = 3;
 const RAYS: usize = 12;
@@ -142,11 +151,17 @@ struct Piece {
 
 struct Scatter {
     grid: [u32; 2],
+    grid_f: [f32; 2],
     block: f32,
     salt: u32,
     time: f32,
     arguments: Arguments,
     direction: [f32; 2],
+    abs_dir: [f32; 2],
+    dir_norm: f32,
+    age_denom: f32,
+    max_life: f32,
+    radial: bool,
     far: f32,
 }
 
@@ -166,14 +181,38 @@ impl Scatter {
         let [x, y, ..] = a[2];
         let given = length([x, y]);
         let direction = if given > 0. { [x / given, y / given] } else { [1., 0.] };
+        let abs_dir = [direction[0].abs(), direction[1].abs()];
+        let dir_norm = 0.5 * (abs_dir[0] + abs_dir[1]);
+        let age_denom = 0.64 + a[1][1] + a[1][2];
+        let max_life = (a[5][0] + (a[5][1] - a[5][0])).max(a[7][1] * (0.7 + 0.6));
+        let radial = a[2][2] > 0.;
         let [w, h] = shade.size;
         let far = length([x.abs().max((x - w).abs()), y.abs().max((y - h).abs())]).max(1.);
-        Self { grid, block, salt, time: shade.time, arguments: a, direction, far }
+        Self {
+            grid,
+            grid_f: [grid[0] as f32, grid[1] as f32],
+            block,
+            salt,
+            time: shade.time,
+            arguments: a,
+            direction,
+            abs_dir,
+            dir_norm,
+            age_denom,
+            max_life,
+            radial,
+            far,
+        }
     }
 
+    #[cfg(test)]
     fn piece(&self, index: u32, origin: [f32; 2]) -> Option<Piece> {
+        self.piece_at(index % self.grid[0], index / self.grid[0], index, origin)
+    }
+
+    fn piece_at(&self, column: u32, row: u32, index: u32, origin: [f32; 2]) -> Option<Piece> {
         let a = &self.arguments;
-        let cell = [(index % self.grid[0]) as f32, (index / self.grid[0]) as f32];
+        let cell = [column as f32, row as f32];
         let key = index.wrapping_mul(8).wrapping_add(self.salt);
         let r = |i| scatter_hash(key.wrapping_add(i));
         let [sweep, ragged, jitter, sway] = a[1];
@@ -181,10 +220,10 @@ impl Scatter {
         let [_, _, spread, drag] = a[4];
         let [low, high, fade_from, ramp] = a[5];
         let [scale_from, scale_to, glow_amount, glow_until] = a[6];
-        let mut center = origin.map(|v| v + 0.5 * self.block);
+        let mut center = [origin[0] + 0.5 * self.block, origin[1] + 0.5 * self.block];
         let still = || Some(Piece { center, scale: 1., alpha: 1., glow: 0. });
         let age_at = |front: f32, noise: f32, delay: f32| {
-            let moment = ((0.64 * front + ragged * noise + jitter * delay) / (0.64 + ragged + jitter)).clamp(0., 1.);
+            let moment = ((0.64 * front + ragged * noise + jitter * delay) / self.age_denom).clamp(0., 1.);
             self.time - sweep * moment
         };
         let settled = |front| {
@@ -192,29 +231,28 @@ impl Scatter {
                 return Some(still());
             }
             let latest = age_at(front, 1.001, 1.);
-            let life = (low + (high - low)).max(a[7][1] * (0.7 + 0.6));
-            (latest >= ramp && latest - ramp * 0.5 >= life).then_some(None)
+            (latest >= ramp && latest - ramp * 0.5 >= self.max_life).then_some(None)
         };
-        let (front, wave, wind, bias) = if a[2][2] > 0. {
+        let (front, wave, wind, bias) = if self.radial {
             let middle = [a[2][0], a[2][1]];
-            let rel: [f32; 2] = from_fn(|i| (cell[i] + 0.5) * self.block - middle[i]);
+            let rel = [(cell[0] + 0.5) * self.block - middle[0], (cell[1] + 0.5) * self.block - middle[1]];
             let distance = length(rel);
             let front = distance / self.far;
             if let Some(piece) = settled(front) {
                 return piece;
             }
-            let outward = if distance > 0.001 { rel.map(|v| v / distance) } else { [0., 1.] };
+            let outward = if distance > 0.001 { [rel[0] / distance, rel[1] / distance] } else { [0., 1.] };
             let turn = rel[1].atan2(rel[0]) / TAU + 0.5;
             let wave = scatter_noise(turn * 11., self.salt.wrapping_add(41)) * 0.6 + scatter_noise(turn * 37. + front * 4., self.salt.wrapping_add(53)) * 0.4 - 0.5;
-            (front, wave, outward.map(|v| v * a[4][0]), outward.map(|v| v * a[3][2]))
+            (front, wave, [outward[0] * a[4][0], outward[1] * a[4][0]], [outward[0] * a[3][2], outward[1] * a[3][2]])
         } else {
             let direction = self.direction;
-            let n: [f32; 2] = from_fn(|i| (cell[i] + 0.5) / self.grid[i] as f32);
-            let front = (((n[0] - 0.5) * direction[0] + (n[1] - 0.5) * direction[1]) / (0.5 * (direction[0].abs() + direction[1].abs())) + 1.) * 0.5;
+            let n = [(cell[0] + 0.5) / self.grid_f[0], (cell[1] + 0.5) / self.grid_f[1]];
+            let front = (((n[0] - 0.5) * direction[0] + (n[1] - 0.5) * direction[1]) / self.dir_norm + 1.) * 0.5;
             if let Some(piece) = settled(front) {
                 return piece;
             }
-            let (across, along) = (1. - front, n[0] * direction[1].abs() + n[1] * direction[0].abs());
+            let (across, along) = (1. - front, n[0] * self.abs_dir[1] + n[1] * self.abs_dir[0]);
             let wave = scatter_noise((along + across * 0.35) * 5., self.salt.wrapping_add(11)) * 0.65 + scatter_noise(along * 19. - across * 3., self.salt.wrapping_add(29)) * 0.35 - 0.5;
             (front, wave, [a[4][0], a[4][1]], [a[3][2], a[3][3]])
         };
@@ -231,9 +269,8 @@ impl Scatter {
             }
             let pull = length(wind);
             if pull > 0. {
-                for i in 0..2 {
-                    center[i] += wind[i] / pull * 4. * progress * progress;
-                }
+                center[0] += wind[0] / pull * 4. * progress * progress;
+                center[1] += wind[1] / pull * 4. * progress * progress;
             }
             return Some(Piece { center, scale: 1. - progress * progress, alpha: 1. - progress, glow: (1. - progress) * glow_amount * 0.55 });
         }
@@ -241,19 +278,30 @@ impl Scatter {
         if progress >= 1. {
             return None;
         }
-        let (sin, cos) = (r(2) * TAU).sin_cos();
-        let strength = kick * (floor_share + (1. - floor_share) * r(3));
-        let push = [cos * strength + bias[0] * kick, sin * strength + bias[1] * kick];
-        let pull = wind.map(|v| v * (1. - spread * 0.5 + spread * r(4)));
-        let swing = sway * progress * progress;
-        let swing = [(own * 5.3 + r(5) * TAU).sin() * swing, (own * 4.1 + life * TAU).cos() * swing];
-        for i in 0..2 {
-            center[i] += swing[i] + if drag > 0.0001 {
-                let terminal = pull[i] / drag;
-                terminal * own + (push[i] - terminal) * ((1. - (-drag * own).exp()) / drag)
-            } else {
-                push[i] * own + 0.5 * pull[i] * own * own
-            };
+        let push = if kick == 0. {
+            [0., 0.]
+        } else {
+            let (sin, cos) = (r(2) * TAU).sin_cos();
+            let strength = kick * (floor_share + (1. - floor_share) * r(3));
+            [cos * strength + bias[0] * kick, sin * strength + bias[1] * kick]
+        };
+        let wscale = 1. - spread * 0.5 + spread * r(4);
+        let pull = [wind[0] * wscale, wind[1] * wscale];
+        let swing_amp = sway * progress * progress;
+        let swing = if swing_amp == 0. && own.is_finite() {
+            [0., 0.]
+        } else {
+            [(own * 5.3 + r(5) * TAU).sin() * swing_amp, (own * 4.1 + life * TAU).cos() * swing_amp]
+        };
+        if drag > 0.0001 {
+            let decay = (1. - (-drag * own).exp()) / drag;
+            let t0 = pull[0] / drag;
+            let t1 = pull[1] / drag;
+            center[0] += swing[0] + (t0 * own + (push[0] - t0) * decay);
+            center[1] += swing[1] + (t1 * own + (push[1] - t1) * decay);
+        } else {
+            center[0] += swing[0] + (push[0] * own + 0.5 * pull[0] * own * own);
+            center[1] += swing[1] + (push[1] * own + 0.5 * pull[1] * own * own);
         }
         let scale = scale_from + (scale_to - scale_from) * smoothstep(0., 1., progress);
         Some(Piece { center, scale, alpha: 1. - smoothstep(fade_from, 1., progress), glow: (1. - smoothstep(0., glow_until, progress)) * glow_amount })
@@ -267,6 +315,7 @@ fn lit([r, g, b, a]: Color, change: impl Fn(usize) -> f32) -> Color {
     [r, g, b, a]
 }
 
+#[derive(Clone, Copy)]
 struct ScatterRow<'a> {
     first: &'a [[u8; 4]],
     second: &'a [[u8; 4]],
@@ -276,6 +325,12 @@ struct ScatterRow<'a> {
 }
 
 impl ScatterRow<'_> {
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.first.is_empty() && self.second.is_empty()
+    }
+
+    #[inline(always)]
     fn covered(&self, x: f32) -> bool {
         if !(x > -1. && x < self.columns as f32) {
             return false;
@@ -287,26 +342,106 @@ impl ScatterRow<'_> {
         {
             return true;
         }
-        self.sample::<1>(x)[0] > 0.
+        self.sample_alpha(x, left, right) > 0.
     }
 
-    fn sample<const N: usize>(&self, x: f32) -> [f32; N] {
+    #[inline(always)]
+    fn sample_alpha(&self, x: f32, left: i32, right: f32) -> f32 {
+        if right == 0. && self.below == 0. {
+            return self.first.get(left as usize).map_or(0., |p| f32::from(p[3]) * self.above);
+        }
+        let mut a = 0.0_f32;
+        if self.first.len() == self.columns && self.second.len() == self.columns && left >= 0 && left + 1 < self.columns as i32 {
+            let li = left as usize;
+            let p00 = self.first[li][3];
+            let p10 = self.first[li + 1][3];
+            let p01 = self.second[li][3];
+            let p11 = self.second[li + 1][3];
+            let ir = 1. - right;
+            a += f32::from(p00) * (ir * self.above);
+            a += f32::from(p10) * (right * self.above);
+            a += f32::from(p01) * (ir * self.below);
+            a += f32::from(p11) * (right * self.below);
+            return a;
+        }
+        let _ = x;
+        let ir = 1. - right;
+        if let Some(p) = self.first.get(left as usize) {
+            a += f32::from(p[3]) * (ir * self.above);
+        }
+        if let Some(p) = self.first.get((left + 1) as usize) {
+            a += f32::from(p[3]) * (right * self.above);
+        }
+        if let Some(p) = self.second.get(left as usize) {
+            a += f32::from(p[3]) * (ir * self.below);
+        }
+        if let Some(p) = self.second.get((left + 1) as usize) {
+            a += f32::from(p[3]) * (right * self.below);
+        }
+        a
+    }
+
+    #[inline(always)]
+    fn alpha_at(&self, x: f32) -> f32 {
         if !(x > -1. && x < self.columns as f32) {
-            return [0.; N];
+            return 0.;
         }
         let left = (x + 1.) as i32 - 1;
         let right = x - left as f32;
-        let read = |pixel: &[u8; 4], i: usize| f32::from(pixel[4 - N + i]);
-        if right == 0. && self.below == 0. {
-            return self.first.get(left as usize).map_or([0.; N], |p| from_fn(|i| read(p, i) * self.above));
+        self.sample_alpha(x, left, right)
+    }
+
+    #[inline(always)]
+    fn sample_rgba(&self, x: f32) -> Color {
+        if !(x > -1. && x < self.columns as f32) {
+            return CLEAR;
         }
-        let mut color = [0.; N];
+        let left = (x + 1.) as i32 - 1;
+        let right = x - left as f32;
+        if right == 0. && self.below == 0. {
+            return self.first.get(left as usize).map_or(CLEAR, |p| [
+                f32::from(p[0]) * self.above,
+                f32::from(p[1]) * self.above,
+                f32::from(p[2]) * self.above,
+                f32::from(p[3]) * self.above,
+            ]);
+        }
+        if left >= 0
+            && left + 1 < self.columns as i32
+            && self.first.len() == self.columns
+            && self.second.len() == self.columns
+        {
+            let li = left as usize;
+            let ir = 1. - right;
+            let w00 = ir * self.above;
+            let w10 = right * self.above;
+            let w01 = ir * self.below;
+            let w11 = right * self.below;
+            let p00 = self.first[li];
+            let p10 = self.first[li + 1];
+            let p01 = self.second[li];
+            let p11 = self.second[li + 1];
+            return [
+                (((f32::from(p00[0]) * w00) + f32::from(p10[0]) * w10) + f32::from(p01[0]) * w01) + f32::from(p11[0]) * w11,
+                (((f32::from(p00[1]) * w00) + f32::from(p10[1]) * w10) + f32::from(p01[1]) * w01) + f32::from(p11[1]) * w11,
+                (((f32::from(p00[2]) * w00) + f32::from(p10[2]) * w10) + f32::from(p01[2]) * w01) + f32::from(p11[2]) * w11,
+                (((f32::from(p00[3]) * w00) + f32::from(p10[3]) * w10) + f32::from(p01[3]) * w01) + f32::from(p11[3]) * w11,
+            ];
+        }
+        self.sample_rgba_edge(left, right)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sample_rgba_edge(&self, left: i32, right: f32) -> Color {
+        let mut color = CLEAR;
         for (row, weight) in [(self.first, self.above), (self.second, self.below)] {
             for (column, share) in [(left, (1. - right) * weight), (left + 1, right * weight)] {
                 if let Some(pixel) = row.get(column as usize) {
-                    for (i, sum) in color.iter_mut().enumerate() {
-                        *sum += read(pixel, i) * share;
-                    }
+                    color[0] += f32::from(pixel[0]) * share;
+                    color[1] += f32::from(pixel[1]) * share;
+                    color[2] += f32::from(pixel[2]) * share;
+                    color[3] += f32::from(pixel[3]) * share;
                 }
             }
         }
@@ -1726,6 +1861,9 @@ impl BuiltinShade<'_> {
     }
 
     fn scatter_pieces(&self, content: &Content<'_>) -> Vec<u8> {
+        const FLAG_PLAIN: u8 = 1;
+        const FLAG_EXACT_STILL: u8 = 2;
+
         #[derive(Clone, Copy)]
         struct ActivePiece {
             origin: [f32; 2],
@@ -1737,6 +1875,7 @@ impl BuiltinShade<'_> {
             right: u32,
             top: u32,
             bottom: u32,
+            flags: u8,
         }
 
         let &[columns, rows, block, ..] = self.starts else { return vec![0; content.pixels.len() * 4] };
@@ -1748,7 +1887,24 @@ impl BuiltinShade<'_> {
         let given = self.arguments[0][1];
         let salt = if given != 0. { given.max(0.) as u32 } else { columns.wrapping_mul(257).wrapping_add(rows.wrapping_mul(131)) % 60_000 };
         let scatter = Scatter::new(self, [columns, rows], block, salt);
-        let pixels = [content.columns as f32, content.rows as f32];
+        let cols = content.columns;
+        let pixels = [cols as f32, content.rows as f32];
+        let dx = content.density[0];
+        let dy = content.density[1];
+        let ox = content.origin[0];
+        let oy = content.origin[1];
+        let is_pow2 = |v: f32| v.is_finite() && v > 0. && (v.to_bits() & 0x007f_ffff) == 0;
+        let exact_grid_ok = ox == 0.
+            && oy == 0.
+            && is_pow2(block)
+            && is_pow2(dx)
+            && is_pow2(dy)
+            && dx >= 1.
+            && dy >= 1.
+            && block * dx >= 1.
+            && block * dy >= 1.
+            && (columns as f64) * (block as f64) * (dx as f64) <= 4_194_304.
+            && (rows as f64) * (block as f64) * (dy as f64) <= 4_194_304.;
         let covered = content.covered();
         let near = |count: u32, axis: usize| {
             let (side, Range { start, end }) = (block * content.density[axis], &covered[axis]);
@@ -1763,22 +1919,150 @@ impl BuiltinShade<'_> {
         if ny_len == 0 || nx_len == 0 {
             return vec![0; content.pixels.len() * 4];
         }
+        let half_block = 0.5 * block;
+        let all_still = exact_grid_ok
+            && self.time <= 0.
+            && scatter.arguments[1][0] >= 0.
+            && scatter.arguments[1][0].is_finite()
+            && scatter.arguments[1][1].is_finite()
+            && scatter.arguments[1][2].is_finite()
+            && scatter.arguments[2][0].is_finite()
+            && scatter.arguments[2][1].is_finite()
+            && scatter.direction[0].is_finite()
+            && scatter.direction[1].is_finite()
+            && scatter.age_denom.is_finite()
+            && scatter.age_denom > 0.
+            && scatter.far.is_finite()
+            && scatter.far > 0.
+            && scatter.dir_norm.is_finite()
+            && scatter.dir_norm > 0.;
+        if all_still {
+            let cell_h = (block * dy) as usize;
+            let cell_w = (block * dx) as usize;
+            let mut out = vec![0u8; content.pixels.len() * 4];
+            let out_px = out.as_chunks_mut::<4>().0;
+            let workers = par_workers(nx_len.saturating_mul(ny_len).saturating_mul(16), ny_len, 200_000, 80_000).min(8);
+            let y_first = near_y.start;
+            let y_end = near_y.end;
+            let first_px_row = (y_first as usize).saturating_mul(cell_h);
+            let end_px_row = ((y_end as usize).saturating_mul(cell_h)).min(content.rows);
+            if first_px_row < end_px_row {
+                let batch = (ny_len / (workers * 4)).clamp(1, 16);
+                let band_bytes = batch * cell_h * cols;
+                let active_slice = &mut out_px[first_px_row * cols..end_px_row * cols];
+                par_strips(active_slice.chunks_mut(band_bytes).enumerate(), workers, |(bi, out_band)| {
+                    let r_start = y_first + (bi * batch) as u32;
+                    let r_end = (r_start + batch as u32).min(y_end);
+                    let total_band_rows = out_band.len() / cols;
+                    for row in r_start..r_end {
+                        let local_row = (row - r_start) as usize * cell_h;
+                        let band_rows = cell_h.min(total_band_rows - local_row);
+                        let py0 = (row as usize) * cell_h;
+                        let orig_y = row as f32 * block;
+                        let y_mid = (orig_y + 0.5 * block) * dy - 0.5;
+                        let y0 = (orig_y + 0.25 * block) * dy - 0.5;
+                        let y1 = (orig_y + 0.75 * block) * dy - 0.5;
+                        let row_mid = content.scatter_row(y_mid);
+                        let y_outside = y1 <= -1. || y0 >= pixels[1];
+                        let mut row_0_cache: Option<Option<ScatterRow<'_>>> = None;
+                        let mut row_1_cache: Option<Option<ScatterRow<'_>>> = None;
+                        if row_mid.is_none() {
+                            if y_outside {
+                                continue;
+                            }
+                            let r0 = content.scatter_row(y0);
+                            let r1 = content.scatter_row(y1);
+                            if r0.is_none_or(|r| r.is_empty()) && r1.is_none_or(|r| r.is_empty()) {
+                                continue;
+                            }
+                            row_0_cache = Some(r0);
+                            row_1_cache = Some(r1);
+                        }
+                        for column in near_x.clone() {
+                            let orig_x = column as f32 * block;
+                            let x_mid = (orig_x + 0.5 * block) * dx - 0.5;
+                            if !row_mid.is_some_and(|r| r.covered(x_mid)) {
+                                if y_outside {
+                                    continue;
+                                }
+                                let x0 = (orig_x + 0.25 * block) * dx - 0.5;
+                                let x1 = (orig_x + 0.75 * block) * dx - 0.5;
+                                if x1 <= -1. || x0 >= pixels[0] {
+                                    continue;
+                                }
+                                let r0 = *row_0_cache.get_or_insert_with(|| content.scatter_row(y0));
+                                if r0.is_none_or(|r| r.alpha_at(x0) <= 0. && r.alpha_at(x1) <= 0.) {
+                                    let r1 = *row_1_cache.get_or_insert_with(|| content.scatter_row(y1));
+                                    if r1.is_none_or(|r| r.alpha_at(x0) <= 0. && r.alpha_at(x1) <= 0.) {
+                                        continue;
+                                    }
+                                }
+                            }
+                            let left = (column as usize) * cell_w;
+                            let right = (left + cell_w).min(cols);
+                            if left >= right {
+                                continue;
+                            }
+                            for ly in 0..band_rows {
+                                let y = py0 + ly;
+                                let src = &content.pixels[y * cols + left..y * cols + right];
+                                let dst = &mut out_band[(local_row + ly) * cols + left..(local_row + ly) * cols + right];
+                                for (pixel, &[r, g, b, a]) in dst.iter_mut().zip(src) {
+                                    *pixel = [r.min(a), g.min(a), b.min(a), a];
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            return out;
+        }
         let eval_row = |row: u32, out_pieces: &mut Vec<ActivePiece>| {
+            let orig_y = row as f32 * block;
+            let y_mid = (orig_y + 0.5 * block) * dy + oy - 0.5;
+            let y0 = (orig_y + 0.25 * block) * dy + oy - 0.5;
+            let y1 = (orig_y + 0.75 * block) * dy + oy - 0.5;
+            let row_mid = content.scatter_row(y_mid);
+            let y_outside = y1 <= -1. || y0 >= pixels[1];
+            let mut row_0_cache: Option<Option<ScatterRow<'_>>> = None;
+            let mut row_1_cache: Option<Option<ScatterRow<'_>>> = None;
+            if row_mid.is_none() {
+                if y_outside {
+                    return;
+                }
+                let r0 = content.scatter_row(y0);
+                let r1 = content.scatter_row(y1);
+                if r0.is_none_or(|r| r.is_empty()) && r1.is_none_or(|r| r.is_empty()) {
+                    return;
+                }
+                row_0_cache = Some(r0);
+                row_1_cache = Some(r1);
+            }
+            let row_base = row * columns;
             for column in near_x.clone() {
-                let index = row * columns + column;
-                let origin = [column as f32 * block, row as f32 * block];
-                let sample = |axis: usize, offset: f32| (origin[axis] + offset * block) * content.density[axis] + content.origin[axis] - 0.5;
-                if !content.scatter_row(sample(1, 0.5)).is_some_and(|r| r.covered(sample(0, 0.5))) {
-                    let (x0, x1, y0, y1) = (sample(0, 0.25), sample(0, 0.75), sample(1, 0.25), sample(1, 0.75));
-                    if x1 <= -1. || x0 >= pixels[0] || y1 <= -1. || y0 >= pixels[1] {
+                let index = row_base + column;
+                let orig_x = column as f32 * block;
+                let x_mid = (orig_x + 0.5 * block) * dx + ox - 0.5;
+                if !row_mid.is_some_and(|r| r.covered(x_mid)) {
+                    if y_outside {
                         continue;
                     }
-                    let empty = |y| content.scatter_row(y).is_none_or(|r| r.sample::<1>(x0)[0] <= 0. && r.sample::<1>(x1)[0] <= 0.);
-                    if empty(y0) && empty(y1) {
+                    let x0 = (orig_x + 0.25 * block) * dx + ox - 0.5;
+                    let x1 = (orig_x + 0.75 * block) * dx + ox - 0.5;
+                    if x1 <= -1. || x0 >= pixels[0] {
                         continue;
+                    }
+                    let r0 = *row_0_cache.get_or_insert_with(|| content.scatter_row(y0));
+                    let e0 = r0.is_none_or(|r| r.alpha_at(x0) <= 0. && r.alpha_at(x1) <= 0.);
+                    if e0 {
+                        let r1 = *row_1_cache.get_or_insert_with(|| content.scatter_row(y1));
+                        if r1.is_none_or(|r| r.alpha_at(x0) <= 0. && r.alpha_at(x1) <= 0.) {
+                            continue;
+                        }
                     }
                 }
-                let Some(piece) = scatter.piece(index, origin) else { continue };
+                let origin = [orig_x, orig_y];
+                let Some(piece) = scatter.piece_at(column, row, index, origin) else { continue };
                 let half = block * piece.scale * 0.5;
                 if half.is_nan() || half <= 0. || piece.alpha <= 0. {
                     continue;
@@ -1792,6 +2076,13 @@ impl BuiltinShade<'_> {
                 if left == right || top == bottom {
                     continue;
                 }
+                let plain = piece.alpha == 1. && piece.glow == 0.;
+                let exact_still = plain
+                    && exact_grid_ok
+                    && half == half_block
+                    && piece.center[0] == orig_x + half_block
+                    && piece.center[1] == orig_y + half_block;
+                let flags = u8::from(plain) | (u8::from(exact_still) << 1);
                 out_pieces.push(ActivePiece {
                     origin,
                     center: piece.center,
@@ -1802,6 +2093,7 @@ impl BuiltinShade<'_> {
                     right,
                     top,
                     bottom,
+                    flags,
                 });
             }
         };
@@ -1838,11 +2130,16 @@ impl BuiltinShade<'_> {
         const BAND_H: usize = 8;
         let n_bands = content.rows.div_ceil(BAND_H);
         let mut counts = vec![0usize; n_bands];
+        let mut band_all_exact = vec![true; n_bands];
         for p in &pieces {
             let b0 = p.top as usize / BAND_H;
             let b1 = (p.bottom as usize - 1) / BAND_H;
-            for c in &mut counts[b0..=b1] {
-                *c += 1;
+            let is_exact = p.flags & FLAG_EXACT_STILL != 0;
+            for b in b0..=b1 {
+                counts[b] += 1;
+                if !is_exact {
+                    band_all_exact[b] = false;
+                }
             }
         }
         let mut offsets = vec![0usize; n_bands + 1];
@@ -1859,7 +2156,6 @@ impl BuiltinShade<'_> {
                 *cur += 1;
             }
         }
-        let cols = content.columns;
         let mut out = vec![0u8; content.pixels.len() * 4];
         let total_piece_area: usize = pieces
             .iter()
@@ -1878,48 +2174,119 @@ impl BuiltinShade<'_> {
                 let y_start = bi * BAND_H;
                 let band_rows = out_chunk.len() / cols;
                 let y_end = y_start + band_rows;
+                if band_all_exact[bi] {
+                    for &pi in list {
+                        let p = &pieces[pi as usize];
+                        let left = p.left as usize;
+                        let right = p.right as usize;
+                        let top = (p.top as usize).max(y_start);
+                        let bottom = (p.bottom as usize).min(y_end);
+                        for y in top..bottom {
+                            let src = &content.pixels[y * cols + left..y * cols + right];
+                            let dst = &mut out_chunk[(y - y_start) * cols + left..(y - y_start) * cols + right];
+                            for (pixel, &[r, g, b, a]) in dst.iter_mut().zip(src) {
+                                *pixel = [r.min(a), g.min(a), b.min(a), a];
+                            }
+                        }
+                    }
+                    return;
+                }
                 let sum = &mut band_sum[..band_rows * cols];
                 sum.fill(CLEAR);
                 for &pi in list {
                     let p = &pieces[pi as usize];
                     let left = p.left as usize;
                     let right = p.right as usize;
+                    let width = right - left;
                     let top = (p.top as usize).max(y_start);
                     let bottom = (p.bottom as usize).min(y_end);
-                    let sample_at = |axis: usize, offset: f32| {
-                        (p.origin[axis] + offset * block) * content.density[axis] + content.origin[axis] - 0.5
-                    };
-                    let source = |axis: usize, pixel: usize| {
-                        let point = (pixel as f32 + 0.5 - content.origin[axis]) / content.density[axis];
-                        sample_at(axis, ((point - p.center[axis] + p.half) / (2. * p.half)).clamp(0., 1.))
-                    };
+                    if p.flags & FLAG_EXACT_STILL != 0 {
+                        for y in top..bottom {
+                            let src = &content.pixels[y * cols + left..y * cols + right];
+                            let start = (y - y_start) * cols + left;
+                            let dst = &mut sum[start..start + width];
+                            for (under, &[rb, gb, bb, ab]) in dst.iter_mut().zip(src) {
+                                if (rb | gb | bb | ab) == 0 {
+                                    continue;
+                                }
+                                let a = U8_INV255[usize::from(ab)];
+                                let r = U8_INV255[usize::from(rb.min(ab))];
+                                let g = U8_INV255[usize::from(gb.min(ab))];
+                                let b = U8_INV255[usize::from(bb.min(ab))];
+                                if ab == 255 || *under == CLEAR {
+                                    *under = [r, g, b, a];
+                                } else {
+                                    let inv = 1. - a;
+                                    *under = [
+                                        r + under[0] * inv,
+                                        g + under[1] * inv,
+                                        b + under[2] * inv,
+                                        a + under[3] * inv,
+                                    ];
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let span = 2. * p.half;
+                    let orig0 = p.origin[0];
+                    let orig1 = p.origin[1];
+                    let c0 = p.center[0];
+                    let c1 = p.center[1];
+                    let half = p.half;
                     let h_slice = &mut horizontal[left..right];
                     for (i, value) in h_slice.iter_mut().enumerate() {
-                        *value = source(0, left + i);
+                        let point = ((left + i) as f32 + 0.5 - ox) / dx;
+                        *value = (orig0 + ((point - c0 + half) / span).clamp(0., 1.) * block) * dx + ox - 0.5;
                     }
-                    let plain = p.alpha == 1. && p.glow == 0.;
+                    let plain = p.flags & FLAG_PLAIN != 0;
+                    let pa = p.alpha;
+                    let pg = p.glow;
                     for y in top..bottom {
-                        let Some(row) = content.scatter_row(source(1, y)) else { continue };
+                        let point_y = (y as f32 + 0.5 - oy) / dy;
+                        let sy = (orig1 + ((point_y - c1 + half) / span).clamp(0., 1.) * block) * dy + oy - 0.5;
+                        let Some(row) = content.scatter_row(sy) else { continue };
                         let start = (y - y_start) * cols + left;
-                        for (under, &x) in sum[start..].iter_mut().zip(h_slice.iter()) {
-                            let mut color = row.sample::<4>(x);
-                            let alpha = color[3];
-                            if plain {
+                        let dst = &mut sum[start..start + width];
+                        if plain {
+                            for (under, &x) in dst.iter_mut().zip(h_slice.iter()) {
+                                let color = row.sample_rgba(x);
                                 if color == CLEAR {
                                     continue;
                                 }
-                                for v in &mut color[..3] {
-                                    *v = v.min(alpha);
-                                }
+                                let alpha = color[3];
+                                let cr = color[0].min(alpha);
+                                let cg = color[1].min(alpha);
+                                let cb = color[2].min(alpha);
                                 if alpha == 1. || *under == CLEAR {
-                                    *under = color;
-                                    continue;
+                                    *under = [cr, cg, cb, alpha];
+                                } else {
+                                    let inv = 1. - alpha;
+                                    *under = [
+                                        cr + under[0] * inv,
+                                        cg + under[1] * inv,
+                                        cb + under[2] * inv,
+                                        alpha + under[3] * inv,
+                                    ];
                                 }
-                            } else {
-                                let glow = p.glow * alpha;
-                                color = from_fn(|i| if i < 3 { (color[i] + glow).min(alpha) * p.alpha } else { alpha * p.alpha });
                             }
-                            *under = from_fn(|i| color[i] + under[i] * (1. - color[3]));
+                        } else {
+                            for (under, &x) in dst.iter_mut().zip(h_slice.iter()) {
+                                let color = row.sample_rgba(x);
+                                let alpha = color[3];
+                                let glow = pg * alpha;
+                                let cr = (color[0] + glow).min(alpha) * pa;
+                                let cg = (color[1] + glow).min(alpha) * pa;
+                                let cb = (color[2] + glow).min(alpha) * pa;
+                                let ca = alpha * pa;
+                                let inv = 1. - ca;
+                                *under = [
+                                    cr + under[0] * inv,
+                                    cg + under[1] * inv,
+                                    cb + under[2] * inv,
+                                    ca + under[3] * inv,
+                                ];
+                            }
                         }
                     }
                 }
@@ -1927,8 +2294,11 @@ impl BuiltinShade<'_> {
                     if color[3] == 0. {
                         continue;
                     }
-                    let [r, g, b, a] = color.map(|v| (v.clamp(0., 1.) * 255. + 0.5) as u8);
-                    *pixel = [r.min(a), g.min(a), b.min(a), a];
+                    let a = (color[3].max(0.).min(1.) * 255. + 0.5) as u8;
+                    let r = ((color[0].max(0.).min(1.) * 255. + 0.5) as u8).min(a);
+                    let g = ((color[1].max(0.).min(1.) * 255. + 0.5) as u8).min(a);
+                    let b = ((color[2].max(0.).min(1.) * 255. + 0.5) as u8).min(a);
+                    *pixel = [r, g, b, a];
                 }
             },
         );
