@@ -1,3 +1,4 @@
+use crate::admission::MAX_MAGNITUDE;
 use crate::geometry::MAX_POLYGON_VERTICES;
 use crate::lanes::{F4, LANES};
 use crate::math::{
@@ -484,9 +485,19 @@ pub fn segment_distance(p1: V2, q1: V2, p2: V2, q2: V2) -> SegmentDistance {
         }
     } else {
         let d12 = dot(d1, d2);
+        let num = d12 * rd2 - rd1 * dd2;
         let denom = dd1 * dd2 - d12 * d12;
+        let within = |v: V2| v.x.abs() <= 4.0 * MAX_MAGNITUDE && v.y.abs() <= 4.0 * MAX_MAGNITUDE;
+        if (!num.is_finite() || !denom.is_finite())
+            && within(p1)
+            && within(q1)
+            && within(p2)
+            && within(q2)
+        {
+            return segment_distance_f64(p1, q1, p2, q2);
+        }
         if denom != 0.0 {
-            f1 = clamp((d12 * rd2 - rd1 * dd2) / denom);
+            f1 = clamp(num / denom);
         }
         f2 = (rd2 + d12 * f1) / dd2;
         if f2 < 0.0 {
@@ -500,6 +511,45 @@ pub fn segment_distance(p1: V2, q1: V2, p2: V2, q2: V2) -> SegmentDistance {
     let c1 = p1 + f1 * d1;
     let c2 = p2 + f2 * d2;
     SegmentDistance { c1, c2, f1, f2, distance_squared: length_squared(c1 - c2) }
+}
+
+#[cold]
+fn segment_distance_f64(p1: V2, q1: V2, p2: V2, q2: V2) -> SegmentDistance {
+    let pair = |v: V2| (f64::from(v.x), f64::from(v.y));
+    let sub = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0, a.1 - b.1);
+    let dot64 = |a: (f64, f64), b: (f64, f64)| a.0 * b.0 + a.1 * b.1;
+    let cross64 = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
+    let clamp64 = |t: f64| t.clamp(0.0, 1.0);
+    let p1 = pair(p1);
+    let p2 = pair(p2);
+    let d1 = sub(pair(q1), p1);
+    let d2 = sub(pair(q2), p2);
+    let r = sub(p1, p2);
+    let dd1 = dot64(d1, d1);
+    let dd2 = dot64(d2, d2);
+    let rd1 = dot64(r, d1);
+    let rd2 = dot64(d2, r);
+    let d12 = dot64(d1, d2);
+    let det = cross64(d1, d2);
+    let mut f1 = if det != 0.0 { clamp64(cross64(d2, r) / det) } else { 0.0 };
+    let mut f2 = (rd2 + d12 * f1) / dd2;
+    if f2 < 0.0 {
+        f2 = 0.0;
+        f1 = clamp64(-rd1 / dd1);
+    } else if f2 > 1.0 {
+        f2 = 1.0;
+        f1 = clamp64((d12 - rd1) / dd1);
+    }
+    let c1 = (p1.0 + f1 * d1.0, p1.1 + f1 * d1.1);
+    let c2 = (p2.0 + f2 * d2.0, p2.1 + f2 * d2.1);
+    let diff = sub(c1, c2);
+    SegmentDistance {
+        c1: V2::new(c1.0 as f32, c1.1 as f32),
+        c2: V2::new(c2.0 as f32, c2.1 as f32),
+        f1: f1 as f32,
+        f2: f2 as f32,
+        distance_squared: dot64(diff, diff) as f32,
+    }
 }
 
 #[cfg(test)]
@@ -627,5 +677,58 @@ mod tests {
         assert_eq!((point.c1, point.c2, point.distance_squared), (above, V2::ZERO, 9.0));
         let parallel = segment_distance(start, end, above, end + above);
         assert_eq!((parallel.f1, parallel.f2, parallel.distance_squared), (0.5, 0.0, 9.0));
+    }
+
+    #[test]
+    fn large_segments_do_not_overflow_to_nan_or_report_phantom_contacts() {
+        let gap = segment_distance(
+            V2::new(-1e10, 0.0),
+            V2::ZERO,
+            V2::new(0.5, 0.5),
+            V2::new(1e10, 0.5),
+        );
+        assert_eq!(gap.f1, 1.0);
+        assert_eq!(gap.f2, 0.0);
+        assert_eq!(gap.c1, V2::ZERO);
+        assert_eq!(gap.c2, V2::new(0.5, 0.5));
+        assert_eq!(gap.distance_squared, 0.5);
+
+        let crossing = segment_distance(
+            V2::ZERO,
+            V2::new(1e10, 0.0),
+            V2::new(5e9, -5e9),
+            V2::new(5e9, 5e9),
+        );
+        assert_eq!(crossing.f1, 0.5);
+        assert_eq!(crossing.f2, 0.5);
+        assert_eq!(crossing.c1, V2::new(5e9, 0.0));
+        assert_eq!(crossing.c2, V2::new(5e9, 0.0));
+        assert_eq!(crossing.distance_squared, 0.0);
+
+        let parallel = segment_distance(
+            V2::ZERO,
+            V2::new(1e10, 0.0),
+            V2::new(0.0, 1.0),
+            V2::new(1e10, 1.0),
+        );
+        assert_eq!((parallel.f1, parallel.f2, parallel.distance_squared), (0.0, 0.0, 1.0));
+
+        let tilted = segment_distance(
+            V2::ZERO,
+            V2::new(1e10, 0.0),
+            V2::new(0.0, 1.0),
+            V2::new(1e10, 2.0),
+        );
+        assert_eq!((tilted.f1, tilted.f2, tilted.distance_squared), (0.0, 0.0, 1.0));
+
+        let first = Geometry::Capsule { a: V2::new(-1e10, 0.0), b: V2::ZERO, radius: 0.25 }
+            .hull()
+            .unwrap()
+            .poly();
+        let second = Geometry::Capsule { a: V2::new(0.5, 0.5), b: V2::new(1e10, 0.5), radius: 0.25 }
+            .hull()
+            .unwrap()
+            .poly();
+        assert_eq!(collide(&first, Transform::IDENTITY, &second, Transform::IDENTITY).count, 0);
     }
 }
