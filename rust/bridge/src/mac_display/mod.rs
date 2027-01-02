@@ -209,6 +209,7 @@ struct Node {
     looped: Option<Box<(Loop, LoopPart)>>,
     pixels: Option<std::sync::Arc<loom_runtime::display::Pixels>>,
     is_leaving: bool,
+    edits: u8,
 }
 
 impl Tree {
@@ -936,7 +937,7 @@ const FIXED_DIGITS: u32 = 1 << 17;
 const SLIDING_TEXT: u32 = 1 << 18;
 const STREAM_TEXT: u32 = 1 << 20;
 const SMOOTHED_TEXT: u32 = 1 << 19;
-const TEXT_EDITS: u32 = 12;
+const CHANGING_TEXT: u32 = 1 << 13;
 const LIFT_ROOT: u64 = u64::MAX - 130;
 const LOWER_ROOT: u64 = u64::MAX;
 const UPPER_ROOT: u64 = u64::MAX - 1;
@@ -4162,8 +4163,10 @@ pub(crate) fn present_raised(handle: u64, page: u64, scale: f64, raises: bool, c
                     n.style.radii[3] = 0.;
                 }
             }
-            let edits = (prior.style.flags >> TEXT_EDITS) & 3;
-            n.style.flags |= (edits + u32::from(n.name != prior.name)).min(2) << TEXT_EDITS;
+            n.edits = (prior.edits + u8::from(n.name != prior.name)).min(2);
+            if n.edits == 2 {
+                n.style.flags |= CHANGING_TEXT;
+            }
         }
         if is_root(*id) {
             if slid(*id) || before.map_or([0.; 2], |o| o.style.inner) != n.style.inner {
@@ -4512,6 +4515,73 @@ fn only_direct_app_paragraphs_request_strips_at_retina_scale() {
         }
         assert!(crate::free(page));
     }
+}
+
+#[test]
+fn tiled_text_and_edit_count_keep_separate_flags() {
+    use crate::page::{Output, host::tests::hosted_document, motion_tests::{change_slot, test_document}, step};
+    extern "C" fn accept(_: usize, _: u32, _: u64, _: u64, _: u32, _: &Style, _: *const u8, _: usize, _: *const u64, _: usize) -> bool {
+        true
+    }
+    let enable_direct = |page: u64| {
+        let mut w = b"LPS1LPI1\x06\x03\0\0\0\x05\x06\0\0\0render\x06\x08\0\0\0".to_vec();
+        for n in [320_i64, 400, 0, 1, 2, 1 << 25, 0, 1] {
+            w.push(3);
+            w.extend_from_slice(&n.to_le_bytes());
+        }
+        w.extend([6, 0, 0, 0, 0]);
+        let answer = step(page, Some(&w), Output::Advance);
+        assert_eq!(answer.state, crate::DONE);
+        if answer.id != 0 { assert!(crate::free(answer.id)); }
+    };
+    let flags_of = |handle: u64, page: u64, scale: f64| {
+        assert!(present(handle, page, scale, 0, accept).is_some());
+        let state = find::<Mutex<Presenter>>(handle).unwrap();
+        let state = state.lock().unwrap();
+        let text = state.previous.nodes.iter().map(|(_, node)| node).find(|n| n.style.kind == 9).unwrap();
+        assert_ne!(text.style.flags & SHAPED_TEXT, 0);
+        text.style.flags
+    };
+    let doc = test_document(r#"state body = "One"
+        Text(body).frame(width: 200, height: 24)"#);
+    let page = hosted_document(&doc, 1);
+    enable_direct(page);
+    let handle = open_with_controls(true).id;
+    let first = flags_of(handle, page, 2.);
+    assert_eq!(first & (TILED_TEXT | CHANGING_TEXT), 0);
+    change_slot(page, 1., crate::Input::Text("Two"));
+    let second = flags_of(handle, page, 2.);
+    assert_eq!(second & TILED_TEXT, 0);
+    assert_eq!(second & CHANGING_TEXT, 0);
+    change_slot(page, 2., crate::Input::Text("Three"));
+    let third = flags_of(handle, page, 2.);
+    assert_eq!(third & TILED_TEXT, 0);
+    assert_ne!(third & CHANGING_TEXT, 0);
+    assert!(crate::free(handle) && crate::free(page));
+
+    let tall = test_document(r#"state body = "First\nLast"
+        ScrollView { Text(body).frame(width: 280, height: 4900).selectable() }"#);
+    let page = hosted_document(&tall, 1);
+    enable_direct(page);
+    let handle = open_with_controls(true).id;
+    let first = flags_of(handle, page, 2.);
+    assert_ne!(first & TILED_TEXT, 0);
+    assert_eq!(first & CHANGING_TEXT, 0);
+    let shrunk = flags_of(handle, page, 1.);
+    assert_eq!(shrunk & TILED_TEXT, 0);
+    assert_eq!(shrunk & CHANGING_TEXT, 0);
+    let grown = flags_of(handle, page, 2.);
+    assert_ne!(grown & TILED_TEXT, 0);
+    assert_eq!(grown & CHANGING_TEXT, 0);
+    change_slot(page, 1., crate::Input::Text("Second\nLast"));
+    let edited = flags_of(handle, page, 2.);
+    assert_ne!(edited & TILED_TEXT, 0);
+    assert_eq!(edited & CHANGING_TEXT, 0);
+    change_slot(page, 2., crate::Input::Text("Third\nLast"));
+    let twice = flags_of(handle, page, 2.);
+    assert_ne!(twice & TILED_TEXT, 0);
+    assert_ne!(twice & CHANGING_TEXT, 0);
+    assert!(crate::free(handle) && crate::free(page));
 }
 
 #[test]
