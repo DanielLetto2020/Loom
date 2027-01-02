@@ -900,3 +900,215 @@ fn translucent_blend_fast_paths_match_scalar_and_boundaries() {
         }
     }
 }
+
+#[test]
+fn sprite_sheet_matches_scalar_reference_across_layouts_and_edges() {
+    use std::collections::HashMap;
+
+    fn scalar_sheet(
+        doc: &loom_aseprite_import::Document<'_>,
+        layout: Layout,
+    ) -> Result<(Vec<u32>, Vec<u8>), String> {
+        let fw = layout.frame_width.unwrap_or(doc.width());
+        let fh = layout.frame_height.unwrap_or(doc.height());
+        let columns = layout
+            .columns
+            .unwrap_or_else(|| (doc.frames().len() as f64).sqrt().round() as usize);
+        let rows = doc.frames().len().div_ceil(columns);
+        let dim = |n: usize, size: usize| {
+            let n = isize::try_from(n).ok()?;
+            layout
+                .margin
+                .checked_mul(2)?
+                .checked_add(n.checked_mul(size as isize)?)?
+                .checked_add((n - 1).checked_mul(layout.spacing)?)
+        };
+        let width = dim(columns, fw).ok_or("aseprite atlas size overflows")?;
+        let height = dim(rows, fh).ok_or("aseprite atlas size overflows")?;
+        if width > 512 || height > 512 {
+            return Err(format!(
+                "aseprite atlas is {width} by {height}, pixel art is limited to 512"
+            ));
+        }
+        let refused = || format!("aseprite atlas of {width} by {height} is refused");
+        let width = usize::try_from(width).map_err(|_| refused())?;
+        let height = usize::try_from(height).map_err(|_| refused())?;
+        let mut outside = false;
+        let mut indices = vec![0; width * height];
+        let mut colors = HashMap::new();
+        doc.compose_frames(|frame, canvas| {
+            let col = frame % columns;
+            let row = frame / columns;
+            let step = |n: usize, size: usize| {
+                (n as i128) * (size as i128 + layout.spacing as i128) + layout.margin as i128
+            };
+            let (ox, oy) = (step(col, fw), step(row, fh));
+            for (y, src) in canvas.chunks_exact(doc.width()).enumerate() {
+                let row_start = usize::try_from(oy + y as i128)
+                    .ok()
+                    .filter(|&py| py < height)
+                    .map(|py| py * width);
+                for (x, &color) in src.iter().enumerate() {
+                    if color & 255 == 0 {
+                        continue;
+                    }
+                    let next = u8::try_from(colors.len() + 1).unwrap_or(u8::MAX);
+                    let id = *colors.entry(color).or_insert(next);
+                    if id <= 60 && x < fw && y < fh {
+                        let place = usize::try_from(ox + x as i128)
+                            .ok()
+                            .filter(|&px| px < width)
+                            .and_then(|px| row_start.map(|start| start + px));
+                        match place.and_then(|p| indices.get_mut(p)) {
+                            Some(index) => *index = id,
+                            None => outside = true,
+                        }
+                    }
+                }
+            }
+        })?;
+        if outside {
+            return Err(format!("aseprite atlas of {width} by {height} is refused"));
+        }
+        if colors.len() > 60 {
+            return Err(format!(
+                "aseprite sprite has {} colours, limit 60 — flatten the art or reduce the palette",
+                colors.len()
+            ));
+        }
+        let mut palette = Vec::with_capacity(colors.len() + 1);
+        palette.push(0);
+        palette.extend(colors.keys());
+        palette.sort_unstable();
+        let mut remap = [0u8; 61];
+        for (i, color) in palette.iter().enumerate().skip(1) {
+            remap[usize::from(colors[color])] = i as u8;
+        }
+        for v in &mut indices {
+            *v = remap[*v as usize];
+        }
+        Ok((palette, indices))
+    }
+
+    let make_doc = |w: u16, h: u16, frames: &[Vec<u8>]| {
+        let mut bytes = vec![0u8; 128];
+        bytes[4..6].copy_from_slice(&0xa5e0u16.to_le_bytes());
+        bytes[6..8].copy_from_slice(&(frames.len() as u16).to_le_bytes());
+        bytes[8..10].copy_from_slice(&w.to_le_bytes());
+        bytes[10..12].copy_from_slice(&h.to_le_bytes());
+        bytes[12..14].copy_from_slice(&32u16.to_le_bytes());
+        bytes[14..18].copy_from_slice(&1u32.to_le_bytes());
+        bytes[18..20].copy_from_slice(&100u16.to_le_bytes());
+        for (fi, px) in frames.iter().enumerate() {
+            let mut chunks = Vec::new();
+            if fi == 0 {
+                chunks.push(layer(0, false, 255));
+            }
+            let mut cdata = vec![0u8; 20];
+            cdata[6] = 255;
+            cdata[7] = 0;
+            cdata[16..18].copy_from_slice(&w.to_le_bytes());
+            cdata[18..20].copy_from_slice(&h.to_le_bytes());
+            cdata.extend_from_slice(px);
+            chunks.push(chunk(0x2005, &cdata));
+            let mut frame = vec![0u8; 16];
+            frame[4..6].copy_from_slice(&0xf1fau16.to_le_bytes());
+            frame[6..8].copy_from_slice(&(chunks.len() as u16).to_le_bytes());
+            frame[8..10].copy_from_slice(&100u16.to_le_bytes());
+            frame[12..16].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
+            for c in chunks {
+                frame.extend_from_slice(&c);
+            }
+            let fsize = frame.len() as u32;
+            frame[0..4].copy_from_slice(&fsize.to_le_bytes());
+            bytes.extend_from_slice(&frame);
+        }
+        let size = bytes.len() as u32;
+        bytes[0..4].copy_from_slice(&size.to_le_bytes());
+        bytes
+    };
+
+    let mut state = 0x517c_c1b7_2722_0a95u64;
+    let mut next = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 32) as u32
+    };
+
+    let layouts = [
+        Layout::default(),
+        Layout { columns: Some(2), frame_width: Some(8), frame_height: Some(6), margin: 0, spacing: 0 },
+        Layout { columns: Some(3), frame_width: Some(12), frame_height: Some(10), margin: 2, spacing: 1 },
+        Layout { columns: Some(2), frame_width: Some(10), frame_height: Some(10), margin: -2, spacing: 0 },
+        Layout { columns: Some(2), frame_width: Some(10), frame_height: Some(10), margin: 0, spacing: -3 },
+        Layout { columns: Some(2), frame_width: Some(10), frame_height: Some(10), margin: -1, spacing: -4 },
+        Layout { columns: Some(4), frame_width: Some(6), frame_height: Some(6), margin: 1, spacing: -2 },
+        Layout { columns: Some(1), frame_width: Some(1), frame_height: Some(1), margin: 0, spacing: 0 },
+        Layout { columns: Some(1), frame_width: Some(10), frame_height: Some(10), margin: -5, spacing: 0 },
+        Layout { columns: Some(2), frame_width: Some(10), frame_height: Some(10), margin: -12, spacing: 2 },
+    ];
+
+    for (w, h, nf, ncolors) in [
+        (10u16, 10u16, 4usize, 1usize),
+        (10, 10, 4, 16),
+        (10, 10, 4, 48),
+        (10, 10, 4, 60),
+        (10, 10, 4, 61),
+        (10, 10, 4, 72),
+        (17, 13, 5, 59),
+        (3, 19, 3, 25),
+    ] {
+        let mut palette = Vec::with_capacity(ncolors);
+        for _ in 0..ncolors {
+            let v = next();
+            palette.push([(v & 255) as u8, ((v >> 8) & 255) as u8, ((v >> 16) & 255) as u8, 1 + ((v >> 24) as u8 % 255)]);
+        }
+        let mut frames = Vec::with_capacity(nf);
+        for _ in 0..nf {
+            let mut px = Vec::with_capacity(w as usize * h as usize * 4);
+            for _ in 0..(w as usize * h as usize) {
+                let r = next();
+                if r & 7 == 0 {
+                    px.extend_from_slice(&[0, 0, 0, 0]);
+                } else if r & 15 == 1 {
+                    px.extend_from_slice(&[(r >> 8) as u8, (r >> 16) as u8, (r >> 24) as u8, 0]);
+                } else {
+                    px.extend_from_slice(&palette[(r as usize) % ncolors]);
+                }
+            }
+            frames.push(px);
+        }
+        let raw = make_doc(w, h, &frames);
+        let doc = parse(&raw).unwrap();
+        for layout in layouts {
+            let got = doc.make_sprite_sheet("s", layout).map(|s| (s.palette, s.indices));
+            let want = scalar_sheet(&doc, layout);
+            assert_eq!(got, want, "w={w} h={h} nf={nf} ncolors={ncolors} layout={layout:?}");
+        }
+    }
+
+    let colliding_colors: Vec<[u8; 4]> = (0..60u32)
+        .map(|i| {
+            let v = i.wrapping_mul(0x9e37_79b1).wrapping_add(0x0102_03ff) | 0xff;
+            v.to_be_bytes()
+        })
+        .collect();
+    let mut frames = Vec::new();
+    for _ in 0..4 {
+        let mut px = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..(16 * 16) {
+            let c = colliding_colors[(next() as usize) % colliding_colors.len()];
+            px.extend_from_slice(&c);
+        }
+        frames.push(px);
+    }
+    let raw = make_doc(16, 16, &frames);
+    let doc = parse(&raw).unwrap();
+    for layout in [
+        Layout::default(),
+        Layout { columns: Some(2), frame_width: Some(12), frame_height: Some(12), margin: 0, spacing: -2 },
+    ] {
+        let got = doc.make_sprite_sheet("c", layout).map(|s| (s.palette, s.indices));
+        let want = scalar_sheet(&doc, layout);
+        assert_eq!(got, want, "colliding layout={layout:?}");
+    }
+}

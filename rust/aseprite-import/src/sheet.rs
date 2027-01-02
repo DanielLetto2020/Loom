@@ -65,6 +65,83 @@ impl Tag<'_> {
         sequence
     }
 }
+struct ColorTable<'a> {
+    cache: &'a mut [(u32, u8); 512],
+    colors: &'a mut HashMap<u32, u8>,
+}
+
+impl ColorTable<'_> {
+    #[inline(always)]
+    fn id(&mut self, color: u32) -> u8 {
+        let h = (color.wrapping_mul(0x9e3779b1) >> 23) as usize;
+        let slot = self.cache[h];
+        if slot.0 == color {
+            return slot.1;
+        }
+        let alt = self.cache[h ^ 1];
+        if alt.0 == color {
+            return alt.1;
+        }
+        self.insert(color, h)
+    }
+
+    #[inline(never)]
+    fn insert(&mut self, color: u32, h: usize) -> u8 {
+        let next = u8::try_from(self.colors.len() + 1).unwrap_or(u8::MAX);
+        let id = *self.colors.entry(color).or_insert(next);
+        let prev = self.cache[h];
+        if prev.0 != 0 {
+            self.cache[h ^ 1] = prev;
+        }
+        self.cache[h] = (color, id);
+        id
+    }
+}
+
+fn clipped_span(origin: i128, limit: usize, bound: usize) -> (usize, usize) {
+    let limit_i = limit as i128;
+    let bound_i = bound as i128;
+    if limit == 0 || bound == 0 || origin >= bound_i || origin + limit_i <= 0 {
+        return (0, 0);
+    }
+    let lo = if origin < 0 { (-origin) as usize } else { 0 };
+    let hi = if bound_i - origin < limit_i {
+        (bound_i - origin) as usize
+    } else {
+        limit
+    };
+    if lo < hi { (lo, hi) } else { (0, 0) }
+}
+
+fn register_colors(src: &[u32], table: &mut ColorTable<'_>) {
+    for &color in src {
+        if color & 255 != 0 {
+            table.id(color);
+        }
+    }
+}
+
+fn register_outside(src: &[u32], table: &mut ColorTable<'_>, outside: &mut bool) {
+    for &color in src {
+        if color & 255 != 0 && table.id(color) <= 60 {
+            *outside = true;
+        }
+    }
+}
+
+#[inline(always)]
+fn write_span(dst: &mut [u8], src: &[u32], table: &mut ColorTable<'_>) {
+    for (index, &color) in dst.iter_mut().zip(src) {
+        if color & 255 == 0 {
+            continue;
+        }
+        let id = table.id(color);
+        if id <= 60 {
+            *index = id;
+        }
+    }
+}
+
 impl Document<'_> {
     fn clip(
         &self,
@@ -176,8 +253,14 @@ impl Document<'_> {
         let height = usize::try_from(height).map_err(|_| refused())?;
         let mut outside = false;
         let mut indices = vec![0; width * height];
-        let mut colors = HashMap::new();
         let mut cache = [(0u32, 0u8); 512];
+        let mut colors = HashMap::new();
+        let mut table = ColorTable {
+            cache: &mut cache,
+            colors: &mut colors,
+        };
+        let draw_w = self.width.min(fw);
+        let draw_h = self.height.min(fh);
         self.compose_frames(|frame, canvas| {
             let col = frame % columns;
             let row = frame / columns;
@@ -185,32 +268,45 @@ impl Document<'_> {
                 (n as i128) * (size as i128 + spacing as i128) + margin as i128
             };
             let (ox, oy) = (step(col, fw), step(row, fh));
-            for (y, src) in canvas.chunks_exact(self.width).enumerate() {
-                let row_start = usize::try_from(oy + y as i128)
-                    .ok()
-                    .filter(|&py| py < height)
-                    .map(|py| py * width);
-                for (x, &color) in src.iter().enumerate() {
-                    if color & 255 == 0 {
-                        continue;
-                    }
-                    let slot = &mut cache[(color.wrapping_mul(0x9e3779b1) >> 23) as usize];
-                    if slot.0 != color {
-                        let next = u8::try_from(colors.len() + 1).unwrap_or(u8::MAX);
-                        *slot = (color, *colors.entry(color).or_insert(next));
-                    }
-                    let id = slot.1;
-                    if id <= 60 && x < fw && y < fh {
-                        let place = usize::try_from(ox + x as i128)
-                            .ok()
-                            .filter(|&px| px < width)
-                            .and_then(|px| row_start.map(|start| start + px));
-                        match place.and_then(|p| indices.get_mut(p)) {
-                            Some(index) => *index = id,
-                            None => outside = true,
-                        }
-                    }
+            let (xlo, xhi) = clipped_span(ox, draw_w, width);
+            let (ylo, yhi) = clipped_span(oy, draw_h, height);
+            let dst_x = if xlo < xhi {
+                (ox + xlo as i128) as usize
+            } else {
+                0
+            };
+            let mut rows = canvas.chunks_exact(self.width);
+            for _ in 0..ylo {
+                if let Some(src) = rows.next() {
+                    register_outside(&src[..draw_w], &mut table, &mut outside);
+                    register_colors(&src[draw_w..], &mut table);
                 }
+            }
+            for y in ylo..yhi {
+                let Some(src) = rows.next() else { break };
+                let py = (oy + y as i128) as usize;
+                if xlo > 0 {
+                    register_outside(&src[..xlo], &mut table, &mut outside);
+                }
+                if xlo < xhi {
+                    let dst = &mut indices[py * width + dst_x..py * width + dst_x + (xhi - xlo)];
+                    write_span(dst, &src[xlo..xhi], &mut table);
+                }
+                if xhi < draw_w {
+                    register_outside(&src[xhi..draw_w], &mut table, &mut outside);
+                }
+                if draw_w < self.width {
+                    register_colors(&src[draw_w..], &mut table);
+                }
+            }
+            for _ in yhi..draw_h {
+                if let Some(src) = rows.next() {
+                    register_outside(&src[..draw_w], &mut table, &mut outside);
+                    register_colors(&src[draw_w..], &mut table);
+                }
+            }
+            for src in rows {
+                register_colors(src, &mut table);
             }
         })?;
         if outside {
