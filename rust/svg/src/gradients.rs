@@ -270,7 +270,7 @@ impl<'a> Builder<'a> {
         let mut owner = e;
         while value.as_deref().is_some_and(is_inherit) {
             owner = self.tree[owner].parent?;
-            value = self.props(owner).get(name).map(str::to_string);
+            value = self.quiet_props(owner).get(name).map(str::to_string);
         }
         value
     }
