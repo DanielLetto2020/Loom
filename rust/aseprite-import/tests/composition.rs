@@ -835,3 +835,68 @@ fn integer_fast_paths_match_scalar_exhaustively() {
         assert_eq!(actual, want, "normal alpha pixel {i}");
     }
 }
+
+#[test]
+fn translucent_blend_fast_paths_match_scalar_and_boundaries() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 32) as u32
+    };
+    let mut back = Vec::with_capacity(64 * 64 * 4);
+    let mut front = Vec::with_capacity(64 * 64 * 4);
+    let boundaries: &[(u8, u8, u8)] = &[
+        (32, 2, 253),
+        (2, 128, 128),
+        (13, 41, 158),
+        (4, 191, 191),
+        (0, 123, 200),
+        (255, 0, 255),
+        (255, 127, 128),
+        (255, 128, 127),
+        (1, 1, 254),
+        (254, 254, 1),
+    ];
+    for &(a, s, b) in boundaries {
+        back.extend_from_slice(&[b, b, b, 255]);
+        front.extend_from_slice(&[s, s, s, a]);
+    }
+    while back.len() < 64 * 64 * 4 {
+        let bp = next();
+        let fp = next();
+        let a = match (back.len() / 4) % 16 {
+            0 => 0,
+            1 => 255,
+            _ => 1 + (fp & 253) as u8,
+        };
+        back.extend_from_slice(&[bp as u8, (bp >> 8) as u8, (bp >> 16) as u8, 255]);
+        front.extend_from_slice(&[fp as u8, (fp >> 8) as u8, (fp >> 16) as u8, a]);
+    }
+    for mode in 0..=18u8 {
+        let mut upper = layer(0, false, 255);
+        upper[16] = mode;
+        let bytes = file(
+            64,
+            32,
+            &[
+                layer(0, false, 255),
+                upper,
+                cel(0, 64, false, &back),
+                cel(1, 64, false, &front),
+            ],
+        );
+        let mut got = Vec::new();
+        parse(&bytes)
+            .unwrap()
+            .compose_frames(|_, canvas| got = canvas.to_vec())
+            .unwrap();
+        for (i, (&actual, (bp, fp))) in got
+            .iter()
+            .zip(back.as_chunks::<4>().0.iter().zip(front.as_chunks::<4>().0.iter()))
+            .enumerate()
+        {
+            let want = scalar_over(u16::from(mode), u32::from_be_bytes(*fp), u32::from_be_bytes(*bp), 1.0);
+            assert_eq!(actual, want, "mode {mode} translucent pixel {i}");
+        }
+    }
+}

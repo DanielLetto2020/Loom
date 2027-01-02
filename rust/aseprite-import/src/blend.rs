@@ -344,15 +344,28 @@ fn div255_u4(x: U4) -> U4 {
 }
 
 #[inline(always)]
+fn div65025_guarded_u4(x: U4) -> (U4, bool) {
+    let lane = |v: u32| {
+        let shifted = v + 32520;
+        let q = ((shifted as u64 * 0x0102_0305) >> 40) as u32;
+        let r = shifted - q * 65025;
+        (q, r <= 16)
+    };
+    let (q0, b0) = lane(x[0]);
+    let (q1, b1) = lane(x[1]);
+    let (q2, b2) = lane(x[2]);
+    let (q3, b3) = lane(x[3]);
+    ([q0, q1, q2, q3], (b0 | b1) | (b2 | b3))
+}
+
+#[inline(always)]
 fn hard_light_u4(b: U4, s: U4) -> U4 {
     let lane = |b: u32, s: u32| {
-        if s <= 127 {
-            let x = 2 * b * s + 128;
-            (x + (x >> 8)) >> 8
-        } else {
-            let x = 2 * (255 - b) * (255 - s) + 128;
-            255 - ((x + (x >> 8)) >> 8)
-        }
+        let hi = s >> 7;
+        let mask = 0u32.wrapping_sub(hi);
+        let x = 2 * ((b ^ mask) & 255) * ((s ^ mask) & 255) + 128;
+        let v = (x + (x >> 8)) >> 8;
+        if hi == 0 { v } else { 255 - v }
     };
     [
         lane(b[0], s[0]),
@@ -360,6 +373,111 @@ fn hard_light_u4(b: U4, s: U4) -> U4 {
         lane(b[2], s[2]),
         lane(b[3], s[3]),
     ]
+}
+
+#[inline(always)]
+fn hard_light_num_u4(b: U4, s: U4) -> U4 {
+    let lane = |b: u32, s: u32| {
+        let hi = s >> 7;
+        let mask = 0u32.wrapping_sub(hi);
+        let p = 2 * ((b ^ mask) & 255) * ((s ^ mask) & 255);
+        if hi == 0 { p } else { 65025 - p }
+    };
+    [
+        lane(b[0], s[0]),
+        lane(b[1], s[1]),
+        lane(b[2], s[2]),
+        lane(b[3], s[3]),
+    ]
+}
+
+#[inline(always)]
+fn channel_num_u4<const MODE: u16>(b: U4, s: U4) -> U4 {
+    match MODE {
+        1 => [b[0] * s[0], b[1] * s[1], b[2] * s[2], b[3] * s[3]],
+        2 => [
+            (b[0] + s[0]) * 255 - b[0] * s[0],
+            (b[1] + s[1]) * 255 - b[1] * s[1],
+            (b[2] + s[2]) * 255 - b[2] * s[2],
+            (b[3] + s[3]) * 255 - b[3] * s[3],
+        ],
+        3 => hard_light_num_u4(s, b),
+        8 => hard_light_num_u4(b, s),
+        11 => [
+            (b[0] + s[0]) * 255 - 2 * b[0] * s[0],
+            (b[1] + s[1]) * 255 - 2 * b[1] * s[1],
+            (b[2] + s[2]) * 255 - 2 * b[2] * s[2],
+            (b[3] + s[3]) * 255 - 2 * b[3] * s[3],
+        ],
+        _ => [s[0] * 255, s[1] * 255, s[2] * 255, s[3] * 255],
+    }
+}
+
+#[inline(always)]
+fn blend_channel_byte_u4<const MODE: u16>(b: U4, s: U4, a: U4, inv: U4) -> U4 {
+    let m = channel_u4::<MODE>(b, s);
+    div255_u4([
+        m[0] * a[0] + b[0] * inv[0],
+        m[1] * a[1] + b[1] * inv[1],
+        m[2] * a[2] + b[2] * inv[2],
+        m[3] * a[3] + b[3] * inv[3],
+    ])
+}
+
+#[inline(always)]
+fn blend_rgb_alpha_u4<const MODE: u16>(
+    br: U4,
+    bg: U4,
+    bb: U4,
+    sr: U4,
+    sg: U4,
+    sb: U4,
+    a: U4,
+) -> Option<U4> {
+    if matches!(MODE, 4 | 5 | 10 | 16 | 17) {
+        let inv = [255 - a[0], 255 - a[1], 255 - a[2], 255 - a[3]];
+        return Some(pack_channels(
+            blend_channel_byte_u4::<MODE>(br, sr, a, inv),
+            blend_channel_byte_u4::<MODE>(bg, sg, a, inv),
+            blend_channel_byte_u4::<MODE>(bb, sb, a, inv),
+            [255; 4],
+        ));
+    }
+    let bw = [
+        (255 - a[0]) * 255,
+        (255 - a[1]) * 255,
+        (255 - a[2]) * 255,
+        (255 - a[3]) * 255,
+    ];
+    let mr = channel_num_u4::<MODE>(br, sr);
+    let mg = channel_num_u4::<MODE>(bg, sg);
+    let mb = channel_num_u4::<MODE>(bb, sb);
+    let nr = [
+        mr[0] * a[0] + br[0] * bw[0],
+        mr[1] * a[1] + br[1] * bw[1],
+        mr[2] * a[2] + br[2] * bw[2],
+        mr[3] * a[3] + br[3] * bw[3],
+    ];
+    let ng = [
+        mg[0] * a[0] + bg[0] * bw[0],
+        mg[1] * a[1] + bg[1] * bw[1],
+        mg[2] * a[2] + bg[2] * bw[2],
+        mg[3] * a[3] + bg[3] * bw[3],
+    ];
+    let nb = [
+        mb[0] * a[0] + bb[0] * bw[0],
+        mb[1] * a[1] + bb[1] * bw[1],
+        mb[2] * a[2] + bb[2] * bw[2],
+        mb[3] * a[3] + bb[3] * bw[3],
+    ];
+    let (r, br_bad) = div65025_guarded_u4(nr);
+    let (g, bg_bad) = div65025_guarded_u4(ng);
+    let (b, bb_bad) = div65025_guarded_u4(nb);
+    if (br_bad | bg_bad) | bb_bad {
+        None
+    } else {
+        Some(pack_channels(r, g, b, [255; 4]))
+    }
 }
 
 #[inline(always)]
@@ -492,18 +610,23 @@ fn blend_quad<const MODE: u16>(c: U4, p: U4, opacity: f32) -> U4 {
             };
             return pack_channels(mix(sr, br), mix(sg, bg), mix(sb, bb), [255; 4]);
         }
-        if binary_alpha && matches!(MODE, 1 | 2 | 3 | 4 | 5 | 8 | 10 | 11 | 16 | 17) {
+        if matches!(MODE, 1 | 2 | 3 | 4 | 5 | 8 | 10 | 11 | 16 | 17) {
             let [sr, sg, sb] = unpack_u4_rgb(c);
             let [br, bg, bb] = unpack_u4_rgb(p);
-            let blended = pack_channels(
-                channel_u4::<MODE>(br, sr),
-                channel_u4::<MODE>(bg, sg),
-                channel_u4::<MODE>(bb, sb),
-                [255; 4],
-            );
-            return select_u4(keep_pixel, p, blended);
-        }
-        if binary_alpha {
+            if binary_alpha {
+                let blended = pack_channels(
+                    channel_u4::<MODE>(br, sr),
+                    channel_u4::<MODE>(bg, sg),
+                    channel_u4::<MODE>(bb, sb),
+                    [255; 4],
+                );
+                return select_u4(keep_pixel, p, blended);
+            }
+            let a = [c[0] & 255, c[1] & 255, c[2] & 255, c[3] & 255];
+            if let Some(out) = blend_rgb_alpha_u4::<MODE>(br, bg, bb, sr, sg, sb, a) {
+                return out;
+            }
+        } else if binary_alpha {
             let s = unpack_unit_rgb(c);
             let b = unpack_unit_rgb(p);
             let m = mix4::<MODE>(b, s);
