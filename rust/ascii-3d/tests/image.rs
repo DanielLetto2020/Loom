@@ -261,3 +261,112 @@ fn plain_nan_exposure_packs_black() {
     Composer::default().compose(&image, 1, 1, &mut pixel).expect("plain pixel");
     assert_eq!(pixel, [0, 0, 0, 255]);
 }
+
+#[test]
+fn clipped_detail_and_quantized_vignette_match_reference() {
+    let (cw, ch, cols, rows) = (6usize, 6usize, 3usize, 2usize);
+    let (w, h) = (cols * cw - 6, rows * ch - 1);
+    let pixels: Vec<u8> = (0..6 * 4 * 4).map(|i| (i * 47 + 13) as u8).collect();
+    let info = [[0u8; 4]; 6 * 4];
+    let depth = [0.5f32; 6 * 4];
+    let color = |i: usize| [(i * 53 + 7) as u8, (i * 97 + 19) as u8, (i * 29 + 61) as u8];
+    let coarse = [
+        Cell { ink: color(0), paper: color(1), glyph: 0, mode: 0 },
+        Cell { ink: color(2), paper: color(3), glyph: 1, mode: 2 },
+        Cell { ink: color(4), paper: color(5), glyph: 2, mode: 1 },
+        Cell { ink: color(6), paper: color(7), glyph: 0, mode: 1 },
+        Cell { ink: color(8), paper: color(9), glyph: 1, mode: 0 },
+        Cell { ink: color(10), paper: color(11), glyph: 2, mode: 0 },
+    ];
+    let detail: Vec<Cell> = (0..8).map(|i| Cell { ink: color(i + 20), paper: color(i + 30), glyph: 0, mode: 0 }).collect();
+    let alpha: Vec<u8> = (0..cw * ch * 3).map(|i| [0, 255, 127, 128, (i * 37) as u8][i % 5]).collect();
+    let fine_alpha: Vec<u8> = (0..3 * 3 * 3).map(|i| (i * 71) as u8).collect();
+    let mut composer = Composer::default();
+    let mix = |a: f32, b: f32, t: f32| a * (1. - t) + b * t;
+    let quant = |v: f32, steps: f32| if steps < 1. { v } else { (v * steps).round() / steps };
+    let byte = |x: f32| if x > 0. { (x.min(1.) * 255. + 8388608.).to_bits() as u8 } else { 0 };
+    for crisp in [false, true] {
+        for levels in [0u8, 2, 3, 5, 7, 8, 16, 64] {
+            for vignette in [0.0f32, 0.4, 2.5] {
+                let frame = Frame {
+                    width: 6,
+                    height: 4,
+                    cols,
+                    rows,
+                    pixels: &pixels,
+                    info: &info,
+                    depth: &depth,
+                    cell: [cw, ch],
+                    fine_level: 2,
+                    config: Config { crisp, levels, vignette, edges: false, ..Config::default() },
+                    ..Frame::default()
+                };
+                let image = Image {
+                    frame: &frame,
+                    atlas: Masks { slot: [cw, ch], alpha: &alpha },
+                    coarse: &coarse,
+                    fine: Some(Masks { slot: [3, 3], alpha: &fine_alpha }),
+                    detail: &detail,
+                };
+                let mut got = vec![0u8; w * h * 4];
+                composer.compose(&image, w, h, &mut got).expect("row fast");
+                let steps = levels.saturating_sub(1) as f32;
+                let vig = (vignette * 0.225).max(0.);
+                for y in 0..h {
+                    let row = y / ch;
+                    let v = ((y as f32 + 0.5) / ch as f32 - 0.5).max(0.);
+                    let top = (v as usize).min(rows - 1);
+                    let bottom = (top + 1).min(rows - 1);
+                    let vy = v - top as f32;
+                    let ey = (y as f32 + 0.5) / h as f32 * 2. - 1.;
+                    let my = ((row * ch) as f32 + ch as f32 * 0.5) / h as f32 * 2. - 1.;
+                    for x in 0..w {
+                        let col = x / cw;
+                        let cell = coarse[row * cols + col];
+                        if cell.mode == 2 {
+                            continue;
+                        }
+                        let u = ((x as f32 + 0.5) / cw as f32 - 0.5).max(0.);
+                        let left = (u as usize).min(cols - 1);
+                        let right = (left + 1).min(cols - 1);
+                        let ux = u - left as f32;
+                        let ex = (x as f32 + 0.5) / w as f32 * 2. - 1.;
+                        let mx = ((col * cw) as f32 + cw as f32 * 0.5) / w as f32 * 2. - 1.;
+                        let scale = if crisp { 1. - vig * (mx * mx + my * my) } else { 1. - vig * (ex * ex + ey * ey) };
+                        let p = (y * w + x) * 4;
+                        if row == 1 && col == 0 {
+                            let sx = (x / 3).min(1);
+                            let sy = ((y - ch) / 3).min(1);
+                            let sub = detail[4 + sy * 2 + sx];
+                            let a = fine_alpha[(sub.glyph as usize * 3 + (y - ch) % 3) * 3 + x % 3] as f32 / 255.;
+                            for k in 0..3 {
+                                let base = quant(sub.paper[k] as f32 / 255., steps);
+                                let ink = quant(sub.ink[k] as f32 / 255., steps);
+                                let expected = byte(mix(base, ink, a) * scale);
+                                assert_eq!(got[p + k], expected, "detail {crisp} {levels} {vignette} {x} {y} {k}");
+                            }
+                            assert_eq!(got[p + 3], 255);
+                            continue;
+                        }
+                        let a = alpha[(cell.glyph as usize * ch + y % ch) * cw + x % cw] as f32 / 255.;
+                        for k in 0..3 {
+                            let base = if crisp {
+                                quant(cell.paper[k] as f32 / 255., steps)
+                            } else {
+                                let t0 = coarse[top * cols + left].paper[k] as f32 / 255.;
+                                let t1 = coarse[top * cols + right].paper[k] as f32 / 255.;
+                                let b0 = coarse[bottom * cols + left].paper[k] as f32 / 255.;
+                                let b1 = coarse[bottom * cols + right].paper[k] as f32 / 255.;
+                                quant(mix(mix(t0, t1, ux), mix(b0, b1, ux), vy), steps)
+                            };
+                            let ink = quant(cell.ink[k] as f32 / 255., steps);
+                            let expected = byte(mix(base, ink, a) * scale);
+                            assert_eq!(got[p + k], expected, "{crisp} {levels} {vignette} {x} {y} {k}");
+                        }
+                        assert_eq!(got[p + 3], 255);
+                    }
+                }
+            }
+        }
+    }
+}

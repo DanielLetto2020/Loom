@@ -84,6 +84,8 @@ struct Tile {
 #[derive(Default)]
 pub struct Composer {
     columns: Vec<Place>,
+    edges: Vec<f32>,
+    scales: Vec<f32>,
     taps: Vec<Tap>,
     tiles: Vec<Tile>,
     papers: Vec<Rgb>,
@@ -156,6 +158,109 @@ impl Line {
             self.g[start..end].fill(g);
             self.b[start..end].fill(b);
         }
+    }
+    fn fill_rgb(&mut self, colors: impl Iterator<Item = Rgb>, cw: usize) {
+        for (i, Rgb(r, g, b)) in colors.take(self.r.len().div_ceil(cw)).enumerate() {
+            let start = i * cw;
+            let end = (start + cw).min(self.r.len());
+            self.r[start..end].fill(r);
+            self.g[start..end].fill(g);
+            self.b[start..end].fill(b);
+        }
+    }
+}
+
+#[inline(always)]
+fn round_unit_scaled(y: f32) -> f32 {
+    let f = (y as i32) as f32;
+    if y - f >= 0.5 { f + 1. } else { f }
+}
+
+#[inline(always)]
+fn pack_unit(v: f32) -> u32 {
+    (v * 255. + 8388608.).to_bits() & 255
+}
+
+#[inline(always)]
+fn clamp_scale(scale: f32) -> f32 {
+    if scale > 0. { scale } else { 0. }
+}
+
+#[inline(never)]
+fn paint_crisp<const MASK: bool, const VIGNETTE: bool>(
+    dst: &mut [[u8; 4]],
+    paper: &Line,
+    ink: &Line,
+    alpha: &[f32],
+    scales: &[f32],
+) {
+    let n = dst.len();
+    let (pr, pg, pb) = (&paper.r[..n], &paper.g[..n], &paper.b[..n]);
+    let (ir, ig, ib) = (&ink.r[..n], &ink.g[..n], &ink.b[..n]);
+    let mask = &alpha[..n];
+    let scales = if VIGNETTE { &scales[..n] } else { &[] };
+    for i in 0..n {
+        let (r, g, b) = if MASK {
+            let a = mask[i];
+            let keep = 1. - a;
+            (pr[i] * keep + ir[i] * a, pg[i] * keep + ig[i] * a, pb[i] * keep + ib[i] * a)
+        } else {
+            (pr[i], pg[i], pb[i])
+        };
+        let (r, g, b) = if VIGNETTE {
+            let s = clamp_scale(scales[i]);
+            (r * s, g * s, b * s)
+        } else {
+            (r, g, b)
+        };
+        dst[i] = (pack_unit(r) | (pack_unit(g) << 8) | (pack_unit(b) << 16) | 0xff000000).to_le_bytes();
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn paint_general<const MASK: bool, const QUANTIZE: bool, const VIGNETTE: bool>(
+    dst: &mut [[u8; 4]],
+    upper: &Line,
+    lower: &Line,
+    ink: &Line,
+    alpha: &[f32],
+    edges: &[f32],
+    share: f32,
+    row_edge: f32,
+    vig: f32,
+    steps: f32,
+) {
+    let n = dst.len();
+    let (ur, ug, ub) = (&upper.r[..n], &upper.g[..n], &upper.b[..n]);
+    let (lr, lg, lb) = (&lower.r[..n], &lower.g[..n], &lower.b[..n]);
+    let (ir, ig, ib) = (&ink.r[..n], &ink.g[..n], &ink.b[..n]);
+    let mask = &alpha[..n];
+    let edges = if VIGNETTE { &edges[..n] } else { &[] };
+    let keep_share = 1. - share;
+    for i in 0..n {
+        let mut pr = ur[i] * keep_share + lr[i] * share;
+        let mut pg = ug[i] * keep_share + lg[i] * share;
+        let mut pb = ub[i] * keep_share + lb[i] * share;
+        if QUANTIZE {
+            pr = round_unit_scaled(pr * steps) / steps;
+            pg = round_unit_scaled(pg * steps) / steps;
+            pb = round_unit_scaled(pb * steps) / steps;
+        }
+        let (r, g, b) = if MASK {
+            let a = mask[i];
+            let keep = 1. - a;
+            (pr * keep + ir[i] * a, pg * keep + ig[i] * a, pb * keep + ib[i] * a)
+        } else {
+            (pr, pg, pb)
+        };
+        let (r, g, b) = if VIGNETTE {
+            let s = clamp_scale(1. - vig * (edges[i] + row_edge));
+            (r * s, g * s, b * s)
+        } else {
+            (r, g, b)
+        };
+        dst[i] = (pack_unit(r) | (pack_unit(g) << 8) | (pack_unit(b) << 16) | 0xff000000).to_le_bytes();
     }
 }
 
@@ -294,6 +399,33 @@ fn plain_row(
         if indices != 0 {
             return Err(Error::Length);
         }
+    } else if matches!(f.sets, [[1., ..]]) {
+        let mut indices = 0;
+        let top_row = |x: usize| top[x];
+        let bot_row = |x: usize| bottom[x];
+        let ys = 1. - y.share;
+        let yv = y.share;
+        for (k, (out, &x)) in dst.iter_mut().zip(taps).enumerate() {
+            indices |= info[x.nearest as usize][2];
+            let s = clamp_scale(scale(k));
+            let [p, q, r, b] = [
+                top_row(x.first as usize),
+                top_row(x.second as usize),
+                bot_row(x.first as usize),
+                bot_row(x.second as usize),
+            ];
+            let xs = 1. - x.share;
+            let xv = x.share;
+            let ch = |c: usize| {
+                let top = UNIT[p[c] as usize] * xs + UNIT[q[c] as usize] * xv;
+                let bot = UNIT[r[c] as usize] * xs + UNIT[b[c] as usize] * xv;
+                (top * ys + bot * yv) * s
+            };
+            *out = (pack_unit(ch(0)) | (pack_unit(ch(1)) << 8) | (pack_unit(ch(2)) << 16) | 0xff000000).to_le_bytes();
+        }
+        if indices != 0 {
+            return Err(Error::Length);
+        }
     } else {
         for (k, (out, &x)) in dst.iter_mut().zip(taps).enumerate() {
             let set = info[x.nearest as usize][2] as usize;
@@ -368,7 +500,9 @@ impl Composer {
                 + line(&self.lower)
                 + line(&self.ink)
                 + self.coverage.capacity()
-                + self.mask.capacity())
+                + self.mask.capacity()
+                + self.edges.capacity()
+                + self.scales.capacity())
                 * size_of::<f32>()
             + self.plain.capacity() * size_of::<std::ops::Range<usize>>()
             + self.active.capacity() * size_of::<u64>()
@@ -478,7 +612,8 @@ impl Composer {
         let vig = (f.config.vignette * 0.225).max(0.);
         let (gw, gh) = ((f.cols * cw) as f32, (f.rows * ch) as f32);
         let unit = unit_blend(vig, steps);
-        let fast = !crisp && unit && cw * ch <= 1024;
+        let row_fast = cw * ch <= 1024;
+        let fast = !crisp && unit && row_fast;
         if !fast {
             resize(&mut self.tiles, f.cols, Tile::default())?;
         }
@@ -487,8 +622,21 @@ impl Composer {
             resize(&mut self.papers, f.cols, Rgb::ZERO)?;
             self.upper.prepare(width)?;
             self.lower.prepare(width)?;
-            for (x, p) in self.columns.iter_mut().enumerate() {
-                *p = Place::new(x, cw, f.cols, width);
+            if row_fast && vig > 0. {
+                resize(&mut self.edges, width, 0.)?;
+                for (x, (p, edge)) in self.columns.iter_mut().zip(self.edges.iter_mut()).enumerate() {
+                    *p = Place::new(x, cw, f.cols, width);
+                    *edge = p.edge;
+                }
+            } else {
+                for (x, p) in self.columns.iter_mut().enumerate() {
+                    *p = Place::new(x, cw, f.cols, width);
+                }
+            }
+        } else if row_fast {
+            self.upper.prepare(width)?;
+            if vig > 0. {
+                resize(&mut self.scales, width, 0.)?;
             }
         }
         if image.coarse.iter().any(|cell| cell.mode == 2) {
@@ -497,13 +645,14 @@ impl Composer {
                 *tap = Tap::new(x, gw, f.width);
             }
         }
-        if fast {
+        if row_fast {
             self.prepare_masks(image.atlas, f.cell, width, height)?;
         }
         let mut glyphs = 0u64;
         let mut next = 0;
         let mut starts = 0..0;
         let mut previous = None;
+        let vis_cols = width.div_ceil(cw);
         let row_cells = |y: usize| &image.coarse[y * f.cols..][..f.cols];
         for (y, line) in pixels.chunks_exact_mut(width * 4).enumerate() {
             let row = y / ch;
@@ -517,6 +666,7 @@ impl Composer {
                 }
             } else if y % ch == 0 {
                 let mid_y = ((row * ch) as f32 + ch as f32 * 0.5) / height as f32 * 2. - 1.;
+                glyphs = 0;
                 for (col, (tile, c)) in self.tiles.iter_mut().zip(row_cells(row)).enumerate() {
                     let mid_x = ((col * cw) as f32 + cw as f32 * 0.5) / width as f32 * 2. - 1.;
                     let detail = if c.mode == 1 && block > 0 && next + block <= image.detail.len() {
@@ -526,12 +676,28 @@ impl Composer {
                     } else {
                         None
                     };
+                    if col < vis_cols && c.mode != 2 && detail.is_none() && c.glyph < 64 {
+                        glyphs |= 1 << c.glyph;
+                    }
                     *tile = Tile {
                         ink: quantize(color(c.ink), steps),
                         paper: quantize(color(c.paper), steps),
                         vignette: 1. - vig * (mid_x * mid_x + mid_y * mid_y),
                         detail,
                     };
+                }
+                if row_fast {
+                    self.ink.fill_rgb(self.tiles.iter().map(|t| t.ink), cw);
+                    if crisp {
+                        self.upper.fill_rgb(self.tiles.iter().map(|t| t.paper), cw);
+                        if vig > 0. {
+                            for (i, tile) in self.tiles.iter().take(vis_cols).enumerate() {
+                                let start = i * cw;
+                                let end = (start + cw).min(width);
+                                self.scales[start..end].fill(tile.vignette);
+                            }
+                        }
+                    }
                 }
             }
             if !crisp && previous != Some(place.first) {
@@ -558,6 +724,61 @@ impl Composer {
                         let color = image.details(fine, start, col, y, steps);
                         for (x, out) in dst.iter_mut().enumerate().skip(col * cw).take(cw) {
                             let Rgb(r, g, b) = color(x);
+                            *out = [byte(r), byte(g), byte(b), 255];
+                        }
+                    }
+                }
+                continue;
+            }
+            if row_fast {
+                let cells = row_cells(row);
+                let dst = line.as_chunks_mut::<4>().0;
+                let has_mask = self.active[y % ch] & glyphs != 0;
+                if has_mask {
+                    let cover = match cw {
+                        6 => coverage::<6>,
+                        8 => coverage::<8>,
+                        10 => coverage::<10>,
+                        12 => coverage::<12>,
+                        _ => coverage::<0>,
+                    };
+                    cover(&self.mask, y % ch, cells, cw, &mut self.coverage);
+                }
+                if crisp {
+                    match (has_mask, vig > 0.) {
+                        (true, true) => paint_crisp::<true, true>(dst, &self.upper, &self.ink, &self.coverage, &self.scales),
+                        (true, false) => paint_crisp::<true, false>(dst, &self.upper, &self.ink, &self.coverage, &self.scales),
+                        (false, true) => paint_crisp::<false, true>(dst, &self.upper, &self.ink, &self.coverage, &self.scales),
+                        (false, false) => paint_crisp::<false, false>(dst, &self.upper, &self.ink, &self.coverage, &self.scales),
+                    }
+                } else {
+                    let q = steps >= 1.;
+                    let v = vig > 0.;
+                    match (has_mask, q, v) {
+                        (true, true, true) => paint_general::<true, true, true>(dst, &self.upper, &self.lower, &self.ink, &self.coverage, &self.edges, place.share, place.edge, vig, steps),
+                        (true, true, false) => paint_general::<true, true, false>(dst, &self.upper, &self.lower, &self.ink, &self.coverage, &self.edges, place.share, place.edge, vig, steps),
+                        (true, false, true) => paint_general::<true, false, true>(dst, &self.upper, &self.lower, &self.ink, &self.coverage, &self.edges, place.share, place.edge, vig, steps),
+                        (false, true, true) => paint_general::<false, true, true>(dst, &self.upper, &self.lower, &self.ink, &self.coverage, &self.edges, place.share, place.edge, vig, steps),
+                        (false, true, false) => paint_general::<false, true, false>(dst, &self.upper, &self.lower, &self.ink, &self.coverage, &self.edges, place.share, place.edge, vig, steps),
+                        (false, false, true) => paint_general::<false, false, true>(dst, &self.upper, &self.lower, &self.ink, &self.coverage, &self.edges, place.share, place.edge, vig, steps),
+                        _ => paint::<true>(dst, &self.upper, &self.lower, &self.ink, &self.coverage, place.share),
+                    }
+                }
+                for (col, &cell) in cells.iter().take(vis_cols).enumerate() {
+                    let x = col * cw;
+                    let end = (x + cw).min(width);
+                    let tile = self.tiles[col];
+                    if cell.mode == 2 {
+                        let unscaled = vig == 0.;
+                        plain_row(f, vertical, &self.taps[x..], &mut dst[x..end], unscaled, |k| {
+                            if crisp { tile.vignette } else { 1. - vig * (self.columns[x + k].edge + place.edge) }
+                        })?;
+                    } else if let Some((start, fine)) = tile.detail.zip(image.fine) {
+                        let color = image.details(fine, start, col, y, steps);
+                        for (k, out) in dst[x..end].iter_mut().enumerate() {
+                            let px = x + k;
+                            let scale = if crisp { tile.vignette } else { 1. - vig * (self.columns[px].edge + place.edge) };
+                            let Rgb(r, g, b) = color(px) * scale;
                             *out = [byte(r), byte(g), byte(b), 255];
                         }
                     }
