@@ -183,3 +183,23 @@ fn source_follows_the_folder() {
     fs::create_dir(dir.join("Gallery.loom")).unwrap();
     assert!(format!("{}", folder.source("Gallery").unwrap_err()).contains("No mockup named Gallery"));
 }
+
+#[test]
+fn folder_preserves_root_and_leading_parent_components() {
+    use std::path::Path;
+    for (input, expected) in [
+        ("../../mockups", "../../mockups"),
+        ("../../../a/b", "../../../a/b"),
+        ("a/../b", "b"),
+        ("a/../../b", "../b"),
+        ("a/../../../b", "../../b"),
+        ("/..", "/"),
+        ("/../..", "/"),
+        ("/a/../../mockups", "/mockups"),
+        ("/a/../../../b", "/b"),
+        ("/a/./b/../c", "/a/c"),
+    ] {
+        assert_eq!(MockupFolder::new(input).directory(), Path::new(expected), "{input}");
+    }
+    assert_eq!(MockupFolder::checkout("../..").directory(), Path::new("../../mockups"));
+}
