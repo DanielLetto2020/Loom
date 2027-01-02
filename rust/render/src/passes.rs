@@ -148,17 +148,19 @@ pub fn finest(passes: &[Pass], sharp: bool) -> f32 {
     limit(SOFTEST, most).min(if sharp { f32::INFINITY } else { limit(SHARPEST, least) })
 }
 
-fn table(curve: impl Fn(f32) -> f32) -> Vec<f32> {
-    (0..=LEVELS + 1).map(|level| curve(level.min(LEVELS) as f32 / LEVELS as f32)).collect()
+fn table(curve: impl Fn(f32) -> f32) -> Box<[f32; LEVELS + 2]> {
+    let values: Vec<f32> = (0..=LEVELS + 1).map(|level| curve(level.min(LEVELS) as f32 / LEVELS as f32)).collect();
+    values.into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!())
 }
 
-fn read_table(table: &[f32], value: f32) -> f32 {
+#[inline(always)]
+fn read_table(table: &[f32; LEVELS + 2], value: f32) -> f32 {
     let at = value.clamp(0., 1.) * LEVELS as f32;
-    let level = at as usize;
+    let level = (at as usize).min(LEVELS);
     table[level] + (table[level + 1] - table[level]) * (at - level as f32)
 }
 
-fn relight_slice(cells: &mut [Color], table: &[f32]) {
+fn relight_slice(cells: &mut [Color], table: &[f32; LEVELS + 2]) {
     for [r, g, b, a] in cells {
         let alpha = *a;
         if alpha == 1. {
@@ -169,7 +171,7 @@ fn relight_slice(cells: &mut [Color], table: &[f32]) {
     }
 }
 
-fn relight(cells: &mut [Color], table: &[f32]) {
+fn relight(cells: &mut [Color], table: &[f32; LEVELS + 2]) {
     let n_workers = par_workers(cells.len().saturating_mul(16), cells.len().div_ceil(4096), 512_000, 192_000);
     if n_workers < 2 {
         relight_slice(cells, table);
@@ -179,14 +181,67 @@ fn relight(cells: &mut [Color], table: &[f32]) {
     par_strips(cells.chunks_mut(chunk), n_workers, |part| relight_slice(part, table));
 }
 
-fn to_linear() -> &'static [f32] {
-    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+fn to_linear() -> &'static [f32; LEVELS + 2] {
+    static TABLE: OnceLock<Box<[f32; LEVELS + 2]>> = OnceLock::new();
     TABLE.get_or_init(|| table(decoded))
 }
 
-fn to_gamma() -> &'static [f32] {
-    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+fn to_linear_u8() -> &'static [f32; 256] {
+    static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let tbl = to_linear();
+        from_fn(|i| read_table(tbl, U8_NORM[i]))
+    })
+}
+
+fn to_gamma() -> &'static [f32; LEVELS + 2] {
+    static TABLE: OnceLock<Box<[f32; LEVELS + 2]>> = OnceLock::new();
     TABLE.get_or_init(|| table(encoded))
+}
+
+fn to_gamma_u8() -> &'static [u16; LEVELS + 1] {
+    static TABLE: OnceLock<Box<[u16; LEVELS + 1]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let tbl = to_gamma();
+        let values: Vec<u16> = (0..=LEVELS)
+            .map(|i| {
+                let lo = (tbl[i] * 255. + 0.5) as u8;
+                let hi = (tbl[i + 1] * 255. + 0.5) as u8;
+                u16::from(lo) | (u16::from(hi) << 8)
+            })
+            .collect();
+        values.into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!())
+    })
+}
+
+#[inline(always)]
+fn encode_gamma_u8(table: &[f32; LEVELS + 2], lut: &[u16; LEVELS + 1], value: f32) -> u8 {
+    let at = value.clamp(0., 1.) * LEVELS as f32;
+    let level = (at as usize).min(LEVELS);
+    let pair = lut[level];
+    let lo = pair as u8;
+    if lo == (pair >> 8) as u8 {
+        lo
+    } else {
+        ((table[level] + (table[level + 1] - table[level]) * (at - level as f32)) * 255. + 0.5) as u8
+    }
+}
+
+#[inline(always)]
+fn decode_linear_px([r, g, b, a]: [u8; 4], tbl: &[f32; LEVELS + 2], lut: &[f32; 256]) -> Color {
+    if a == 255 {
+        [lut[usize::from(r)], lut[usize::from(g)], lut[usize::from(b)], 1.0]
+    } else if a > 0 {
+        let alpha = U8_NORM[usize::from(a)];
+        [
+            read_table(tbl, U8_NORM[usize::from(r)] / alpha) * alpha,
+            read_table(tbl, U8_NORM[usize::from(g)] / alpha) * alpha,
+            read_table(tbl, U8_NORM[usize::from(b)] / alpha) * alpha,
+            alpha,
+        ]
+    } else {
+        [U8_NORM[usize::from(r)], U8_NORM[usize::from(g)], U8_NORM[usize::from(b)], 0.0]
+    }
 }
 
 fn kernel(sigma: f32) -> Vec<f32> {
@@ -233,6 +288,27 @@ fn accumulate_taps(sums: &mut [f32], taps: &[(&[f32], f32)]) {
     }
 }
 
+fn across_row_padded(padded: &[Color], out: &mut [Color], kernel: &[f32]) {
+    let o = out.as_flattened_mut();
+    let n = o.len();
+    let k0 = kernel[0];
+    for (sum, &value) in o.iter_mut().zip(padded.as_flattened()) {
+        *sum = 0. + value * k0;
+    }
+    let (fours, tail) = kernel[1..].as_chunks::<4>();
+    for (i, &[w0, w1, w2, w3]) in fours.iter().enumerate() {
+        let input = padded[4 * i + 1..].as_flattened();
+        add_flat4(
+            o,
+            [&input[..n], &input[4..4 + n], &input[8..8 + n], &input[12..12 + n]],
+            [w0, w1, w2, w3],
+        );
+    }
+    for (base, &w) in (1 + fours.len() * 4..).zip(tail.iter()) {
+        add_flat(o, &padded[base..].as_flattened()[..n], w);
+    }
+}
+
 fn across_row(row: &mut [Color], padded: &mut [Color], kernel: &[f32], reach: usize, extends: bool) {
     let columns = row.len();
     padded[reach..reach + columns].copy_from_slice(row);
@@ -243,24 +319,7 @@ fn across_row(row: &mut [Color], padded: &mut [Color], kernel: &[f32], reach: us
         padded[..reach].fill([0.; 4]);
         padded[reach + columns..].fill([0.; 4]);
     }
-    let out = row.as_flattened_mut();
-    let n = out.len();
-    let k0 = kernel[0];
-    for (sum, &value) in out.iter_mut().zip(padded.as_flattened()) {
-        *sum = 0. + value * k0;
-    }
-    let (fours, tail) = kernel[1..].as_chunks::<4>();
-    for (i, &[w0, w1, w2, w3]) in fours.iter().enumerate() {
-        let input = padded[4 * i + 1..].as_flattened();
-        add_flat4(
-            out,
-            [&input[..n], &input[4..4 + n], &input[8..8 + n], &input[12..12 + n]],
-            [w0, w1, w2, w3],
-        );
-    }
-    for (base, &w) in (1 + fours.len() * 4..).zip(tail.iter()) {
-        add_flat(out, &padded[base..].as_flattened()[..n], w);
-    }
+    across_row_padded(padded, row, kernel);
 }
 
 fn across(cells: &mut [Color], columns: usize, kernel: &[f32], extends: bool) {
@@ -376,14 +435,19 @@ fn down_tile(
 }
 
 #[inline(always)]
-fn store_blurred_row(src_colors: &[Color], dst_bytes: &mut [[u8; 4]], gamma: Option<&[f32]>) {
-    if let Some(table) = gamma {
+fn store_blurred_row(src_colors: &[Color], dst_bytes: &mut [[u8; 4]], gamma: Option<(&[f32; LEVELS + 2], &[u16; LEVELS + 1])>) {
+    if let Some((table, lut)) = gamma {
         for (dst, &[mut r, mut g, mut b, a]) in dst_bytes.iter_mut().zip(src_colors) {
             if a == 1. {
-                r = read_table(table, r);
-                g = read_table(table, g);
-                b = read_table(table, b);
-            } else if a > 0. {
+                *dst = [
+                    encode_gamma_u8(table, lut, r),
+                    encode_gamma_u8(table, lut, g),
+                    encode_gamma_u8(table, lut, b),
+                    255,
+                ];
+                continue;
+            }
+            if a > 0. {
                 r = read_table(table, r / a) * a;
                 g = read_table(table, g / a) * a;
                 b = read_table(table, b / a) * a;
@@ -410,7 +474,7 @@ fn down_tile_to_bytes(
     out_tile: &mut [&mut [[u8; 4]]],
     kernel: &[f32],
     extends: bool,
-    gamma: Option<&[f32]>,
+    gamma: Option<(&[f32; LEVELS + 2], &[u16; LEVELS + 1])>,
     scratch: &mut Vec<Color>,
 ) {
     let rows = tile.len();
@@ -503,7 +567,7 @@ struct ContiguousDown<'a> {
     active_rows: usize,
     kernel: &'a [f32],
     extends: bool,
-    gamma: Option<&'a [f32]>,
+    gamma: Option<(&'a [f32; LEVELS + 2], &'a [u16; LEVELS + 1])>,
 }
 
 fn down_contiguous_to_bytes(cells: &[Color], out_px: &mut [[u8; 4]], params: &ContiguousDown<'_>) {
@@ -650,6 +714,7 @@ pub fn draw_into(
                 (0, columns, 0, rows)
             };
             let linear_tbl = pass.linear.then(to_linear);
+            let linear_u8 = pass.linear.then(to_linear_u8);
             cells.resize(active_rows * width, [0.; 4]);
             let h_workers = par_workers(
                 (active_rows * width).saturating_mul(horizontal.len()),
@@ -667,35 +732,50 @@ pub fn draw_into(
                     for (ly, dst_row) in dst_chunk.chunks_exact_mut(width).enumerate() {
                         let sy = (y0 + ly).clamp(h_top, h_bottom);
                         let src_row = &pixels[sy * columns..(sy + 1) * columns];
-                        for (x, dst_c) in dst_row.iter_mut().enumerate() {
-                            let sx = (offset + x).clamp(h_left, h_right);
-                            let [r, g, b, a] = src_row[sx];
-                            let mut c = [
-                                f32::from(r) / 255.,
-                                f32::from(g) / 255.,
-                                f32::from(b) / 255.,
-                                f32::from(a) / 255.,
-                            ];
-                            if let Some(tbl) = linear_tbl {
-                                let alpha = c[3];
-                                if alpha == 1. {
-                                    c[0] = read_table(tbl, c[0]);
-                                    c[1] = read_table(tbl, c[1]);
-                                    c[2] = read_table(tbl, c[2]);
-                                } else if alpha > 0. {
-                                    c[0] = read_table(tbl, c[0] / alpha) * alpha;
-                                    c[1] = read_table(tbl, c[1] / alpha) * alpha;
-                                    c[2] = read_table(tbl, c[2] / alpha) * alpha;
+                        let body = &mut padded[reach_x..reach_x + width];
+                        if let (Some(tbl), Some(lut)) = (linear_tbl, linear_u8) {
+                            if offset >= h_left && offset + width <= h_right + 1 {
+                                for (dst_c, &px) in body.iter_mut().zip(&src_row[offset..offset + width]) {
+                                    *dst_c = decode_linear_px(px, tbl, lut);
+                                }
+                            } else {
+                                for (x, dst_c) in body.iter_mut().enumerate() {
+                                    *dst_c = decode_linear_px(src_row[(offset + x).clamp(h_left, h_right)], tbl, lut);
                                 }
                             }
-                            *dst_c = c;
+                        } else if offset >= h_left && offset + width <= h_right + 1 {
+                            for (dst_c, &[r, g, b, a]) in body.iter_mut().zip(&src_row[offset..offset + width]) {
+                                *dst_c = [
+                                    U8_NORM[usize::from(r)],
+                                    U8_NORM[usize::from(g)],
+                                    U8_NORM[usize::from(b)],
+                                    U8_NORM[usize::from(a)],
+                                ];
+                            }
+                        } else {
+                            for (x, dst_c) in body.iter_mut().enumerate() {
+                                let sx = (offset + x).clamp(h_left, h_right);
+                                let [r, g, b, a] = src_row[sx];
+                                *dst_c = [
+                                    U8_NORM[usize::from(r)],
+                                    U8_NORM[usize::from(g)],
+                                    U8_NORM[usize::from(b)],
+                                    U8_NORM[usize::from(a)],
+                                ];
+                            }
                         }
-                        across_row(dst_row, padded, &horizontal, reach_x, pass.extends);
+                        if pass.extends {
+                            let first = padded[reach_x];
+                            let last = padded[reach_x + width - 1];
+                            padded[..reach_x].fill(first);
+                            padded[reach_x + width..].fill(last);
+                        }
+                        across_row_padded(padded, dst_row, &horizontal);
                     }
                 },
             );
             out.resize(pixels.len() * 4, 0);
-            let gamma_tbl = pass.linear.then(to_gamma);
+            let gamma_tbl = pass.linear.then(|| (to_gamma(), to_gamma_u8()));
             let out_px = out.as_chunks_mut::<4>().0;
             let v_work = (active_rows * width).saturating_mul(vertical.len());
             let v_workers = par_workers(v_work, active_rows, 512_000, 1_000_000);
@@ -1109,5 +1189,86 @@ mod tests {
                 "passes::run bit mismatch case={case} {w}x{h} ps={ps:?}"
             );
         }
+    }
+
+    #[test]
+    fn linear_and_gamma_luts_match_reference_bit_for_bit() {
+        let lin = to_linear();
+        let lin_u8 = to_linear_u8();
+        for i in 0..=255u8 {
+            let expected = read_table(lin, f32::from(i) / 255.);
+            assert_eq!(lin_u8[usize::from(i)].to_bits(), expected.to_bits(), "lin_u8 mismatch at {i}");
+        }
+        let mut checked_px = 0usize;
+        for a in 0..=255u8 {
+            for r in [0u8, 1, a / 2, a, 127, 255] {
+                let px = [r, r.wrapping_mul(3), a.saturating_sub(r), a];
+                let got = decode_linear_px(px, lin, lin_u8);
+                let mut want = px.map(|v| f32::from(v) / 255.);
+                let alpha = want[3];
+                if alpha == 1. {
+                    want[0] = read_table(lin, want[0]);
+                    want[1] = read_table(lin, want[1]);
+                    want[2] = read_table(lin, want[2]);
+                } else if alpha > 0. {
+                    want[0] = read_table(lin, want[0] / alpha) * alpha;
+                    want[1] = read_table(lin, want[1] / alpha) * alpha;
+                    want[2] = read_table(lin, want[2] / alpha) * alpha;
+                }
+                assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "decode_linear_px {px:?}");
+                checked_px += 1;
+            }
+        }
+        assert!(checked_px == 256 * 6);
+
+        let gam = to_gamma();
+        let gam_u8 = to_gamma_u8();
+        let specials = [
+            f32::NAN,
+            -0.0,
+            0.0,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -1.0,
+            -1e-30,
+            1e-45,
+            f32::MIN_POSITIVE,
+            1.0,
+            1.0 + f32::EPSILON,
+            2.0,
+            1e30,
+        ];
+        for v in specials {
+            let want = (read_table(gam, v) * 255. + 0.5) as u8;
+            assert_eq!(encode_gamma_u8(gam, gam_u8, v), want, "gamma special {v:?}");
+        }
+        for k in 0..=LEVELS {
+            let edge = k as f32 / LEVELS as f32;
+            let mid = (k as f32 + 0.5) / LEVELS as f32;
+            for v in [edge.next_down(), edge, edge.next_up(), mid] {
+                let want = (read_table(gam, v) * 255. + 0.5) as u8;
+                assert_eq!(encode_gamma_u8(gam, gam_u8, v), want, "gamma bin {k} {v:?}");
+            }
+        }
+        let mut seed: u64 = 0xd1b5_4a32_d192_ed03;
+        for _ in 0..100_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = (seed >> 40) as f32 / ((1u32 << 24) as f32);
+            let want = (read_table(gam, v) * 255. + 0.5) as u8;
+            assert_eq!(encode_gamma_u8(gam, gam_u8, v), want, "gamma random {v:?}");
+        }
+
+        let mut dst_got = vec![[0u8; 4]; specials.len()];
+        let mut dst_want = vec![[0u8; 4]; specials.len()];
+        let src: Vec<Color> = specials.iter().map(|&v| [v, v * 0.5, 1.0 - v, 1.0]).collect();
+        store_blurred_row(&src, &mut dst_got, Some((gam, gam_u8)));
+        for (dst, &[r, g, b, a]) in dst_want.iter_mut().zip(&src) {
+            let rb = (read_table(gam, r) * 255. + 0.5) as u8;
+            let gb = (read_table(gam, g) * 255. + 0.5) as u8;
+            let bb = (read_table(gam, b) * 255. + 0.5) as u8;
+            let ab = (a * 255. + 0.5) as u8;
+            *dst = [rb.min(ab), gb.min(ab), bb.min(ab), ab];
+        }
+        assert_eq!(dst_got, dst_want);
     }
 }
