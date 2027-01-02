@@ -189,6 +189,19 @@ fn the_flow_path_leads_through_the_stem_into_the_ring() {
 }
 
 #[test]
+fn the_flow_cache_distinguishes_center_x() {
+    let mut cache = FlowCache::default();
+    let first = Point { x: 20.0, y: 20.0 };
+    let second = Point { x: 25.0, y: 20.0 };
+    let radius = 17.0;
+    let first_path = cache.path(40.0, first, radius).clone();
+    let second_path = cache.path(40.0, second, radius).clone();
+    assert_eq!(first_path, FlowPath::new(40.0, first, radius));
+    assert_eq!(second_path, FlowPath::new(40.0, second, radius));
+    assert_ne!(first_path, second_path);
+}
+
+#[test]
 fn frames_stop_at_the_end_of_every_track() {
     let mut model = fetching();
     model.set(state(Glyph::Play, 0.0), true, 1.0, false);
