@@ -432,6 +432,34 @@ fn an_indivisible_thing_is_replaced_or_deleted_in_its_place() {
     assert_state(&editor, "'ab'", 2);
 }
 
+#[test]
+fn insert_atom_checks_the_replaced_position_against_code_blocks() {
+    let code = block("c", Kind::Code { language: Some("rs".into()), runs: run("xy") });
+    let mut editor = editor(vec![paragraph("p", "ab"), code], 1, 1);
+    let atom = |number| Attribute { indivisible: true, next: 0, without_link: number, ..Attribute::default() };
+    editor.numbers_mut().register(7, atom(7));
+    editor.numbers_mut().register(8, atom(8));
+
+    editor.execute(Command::InsertAtom { number: Some(7), replacing: Some(10) });
+    assert_state(&editor, "'ab' code:rs:'xy'", 1);
+    assert!(!editor.can_undo());
+
+    editor.execute(Command::InsertAtom { number: None, replacing: Some(10) });
+    assert_state(&editor, "'ab' code:rs:'xy'", 1);
+    assert!(!editor.can_undo());
+
+    editor.execute(Command::InsertAtom { number: Some(7), replacing: Some(6) });
+    assert_state(&editor, "'ab' code:rs:'xy'", 1);
+    assert!(!editor.can_undo());
+
+    editor.execute(Command::InsertAtom { number: Some(7), replacing: None });
+    assert_eq!(editor.number_at(1), Some(7));
+    editor.execute(Command::Select { anchor: 11, head: 11 });
+    editor.execute(Command::InsertAtom { number: Some(8), replacing: Some(1) });
+    assert_eq!(editor.number_at(1), Some(8));
+    assert_state(&editor, "'\u{fffc}ab' code:rs:'xy'", 2);
+}
+
 const MOVEMENTS: [Movement; 8] = [
     Movement::Left,
     Movement::Right,
