@@ -1410,8 +1410,8 @@ impl Builder {
             let (w, h) = (mask.width, mask.height);
             if w <= 0
                 || h <= 0
-                || w >= MAX_SIDE
-                || h >= MAX_SIDE
+                || w >= MAX_SIDE - 1
+                || h >= MAX_SIDE - 1
                 || mask.coverage.len() as i64 != w * h
             {
                 return self.fail();
@@ -1492,5 +1492,35 @@ impl Builder {
             );
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program_controls::offset;
+
+    #[test]
+    fn vibrant_rejects_masks_that_exceed_max_side_after_padding() {
+        let canvas = Size::new(16.0, 16.0);
+        let rect = Rect::new(0.0, 0.0, 16.0, 16.0);
+        let frame = Frame::window([16, 16]);
+        for (width, height, expected) in [
+            (MAX_SIDE - 2, 1, true),
+            (1, MAX_SIDE - 2, true),
+            (MAX_SIDE - 1, 1, false),
+            (1, MAX_SIDE - 1, false),
+        ] {
+            let mut builder = Builder::new(frame);
+            let mask = Mask {
+                coverage: vec![255; (width * height) as usize],
+                width,
+                height,
+                rect,
+            };
+            let ok = builder.vibrant(Vibrant::new(offset(0.0)), Some(mask), canvas, 1.0, 2.2);
+            assert_eq!(ok, expected, "width={width} height={height}");
+            assert_eq!(builder.finish().is_some(), expected, "width={width} height={height}");
+        }
     }
 }
