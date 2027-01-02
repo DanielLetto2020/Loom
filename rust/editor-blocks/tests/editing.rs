@@ -1893,3 +1893,27 @@ fn table_row_and_column_edits_place_caret_by_visual_column_with_spans() {
     del_row.execute(Command::InsertText("!".into()));
     assert_eq!(shape(&del_row.document().blocks), "table('tall'|'top'|'left'|'!right')");
 }
+
+#[test]
+fn select_table_selects_row_covered_by_row_spans() {
+    let mut ed = editor_at_cell(row_spanning(2), false, 1);
+    ed.execute(Command::DeleteColumns);
+    let table_id = ed.document().blocks[0].id.clone();
+    assert_eq!(grid(&ed), [vec![(1, 2)], vec![], vec![(1, 1)]]);
+
+    ed.execute(Command::SelectTable { table: table_id.clone(), columns: false, first: 1, last: 1 });
+    assert_eq!(
+        ed.table_selection(),
+        Some(&TableSelection { table: table_id.clone(), columns: false, first: 1, last: 1 })
+    );
+    ed.execute(Command::DeleteRows);
+    assert_eq!(shape(&ed.document().blocks), "table('tall'|'left')");
+    assert_eq!(grid(&ed), [vec![(1, 1)], vec![(1, 1)]]);
+
+    let mut inserted = editor_at_cell(row_spanning(2), false, 1);
+    inserted.execute(Command::DeleteColumns);
+    let table_id = inserted.document().blocks[0].id.clone();
+    inserted.execute(Command::SelectTable { table: table_id.clone(), columns: false, first: 1, last: 1 });
+    inserted.execute(Command::InsertRow { above: true });
+    assert_eq!(grid(&inserted), [vec![(1, 3)], vec![], vec![], vec![(1, 1)]]);
+}
