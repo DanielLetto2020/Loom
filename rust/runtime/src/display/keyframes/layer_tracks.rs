@@ -206,12 +206,18 @@ fn run(input: Input<'_>, surface: LayerSurface) -> Option<Vec<LayerTrack>> {
     let whole = read(input, "timelineCurve", timing).map(points);
     with_plan(input, |values, plan| {
         let mut tracks = channels(values, &plan, surface, is_absolute);
+        let has_matrix = plan.lists.iter().any(|track| track.0 == "matrix");
         let Plan { options, timing, .. } = plan;
         let is_alone = !is_absolute && tracks.len() == 1;
         let is_late = options.delay > 0. || options.since.is_some();
         for track in &mut tracks {
             let count = track.values.len() / track.width;
-            let own = timing.iter().rfind(|own| own.0 == track.name).map(|own| own.1);
+            let source = if track.name == "transform" {
+                if has_matrix { "matrix" } else { "scale" }
+            } else {
+                track.name
+            };
+            let own = timing.iter().rfind(|own| own.0 == source).map(|own| own.1);
             track.curves = match (whole, own, options.curves.last()) {
                 (Some(_), ..) => Vec::new(),
                 (None, None, Some(&last)) => {
@@ -332,6 +338,77 @@ fn replacing_then_removing_a_hosted_fade_completes_each_run_once() {
     assert!(runs.is_empty());
     runs.advance(20., &mut ends);
     assert_eq!(ends, [(1, false), (2, false)]);
+}
+
+#[test]
+fn transform_track_keeps_scale_and_matrix_own_curves() {
+    use crate::session::Input::{Double, Int, List, Record, Text};
+
+    let ease_in = points(super::super::timing::named_timing("easeIn").unwrap());
+    let ease_in_out = points(super::super::timing::named_timing("easeInOut").unwrap());
+    let linear = points(Timing::LINEAR);
+    let m0 = List(&[Int(1), Int(0), Int(0), Int(1), Int(0), Int(0)]);
+    let m1 = List(&[Int(2), Int(0), Int(0), Int(2), Int(0), Int(0)]);
+    let m2 = List(&[Int(1), Int(0), Int(0), Int(1), Int(0), Int(10)]);
+
+    let (_, scaled) = tracks(
+        Record(&[
+            ("scale", List(&[Double(0.5), Int(1), Double(1.5)])),
+            ("duration", Int(1)),
+            ("curve", Text("easeOut")),
+            ("scaleCurve", Text("easeInOut")),
+            ("curves", List(&[Text("easeIn"), Text("linear")])),
+        ]),
+        LayerSurface::default(),
+    )
+    .unwrap();
+    assert_eq!(scaled.len(), 1);
+    assert_eq!(scaled[0].path, "transform");
+    assert_eq!(scaled[0].curves, [ease_in_out]);
+
+    let (_, matrix) = tracks(
+        Record(&[
+            ("matrix", List(&[m0, m1, m2])),
+            ("scale", List(&[Int(1), Int(2), Int(3)])),
+            ("duration", Int(2)),
+            ("curve", Text("easeIn")),
+            ("matrixCurve", Text("linear")),
+            ("scaleCurve", Text("easeInOut")),
+        ]),
+        LayerSurface::default(),
+    )
+    .unwrap();
+    assert_eq!(matrix.len(), 1);
+    assert_eq!(matrix[0].path, "transform");
+    assert_eq!(matrix[0].curves, [linear]);
+
+    let (_, matrix_default) = tracks(
+        Record(&[
+            ("matrix", List(&[m0, m1])),
+            ("scale", List(&[Int(1), Int(2)])),
+            ("duration", Int(1)),
+            ("curve", Text("easeIn")),
+            ("scaleCurve", Text("easeInOut")),
+        ]),
+        LayerSurface::default(),
+    )
+    .unwrap();
+    assert_eq!(matrix_default.len(), 1);
+    assert_eq!(matrix_default[0].curves, [ease_in]);
+
+    let (_, empty_matrix) = tracks(
+        Record(&[
+            ("matrix", List(&[])),
+            ("scale", List(&[Int(1), Int(2)])),
+            ("duration", Int(1)),
+            ("curve", Text("easeOut")),
+            ("scaleCurve", Text("easeInOut")),
+        ]),
+        LayerSurface::default(),
+    )
+    .unwrap();
+    assert_eq!(empty_matrix.len(), 1);
+    assert_eq!(empty_matrix[0].curves, [ease_in_out]);
 }
 
 #[repr(C)]
