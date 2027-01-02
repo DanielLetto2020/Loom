@@ -1512,29 +1512,65 @@ impl BuiltinShade<'_> {
         let cell: [f32; 2] = from_fn(|i| self.size[i] / grid[i]);
         let rows = self.starts.len().checked_div(self.columns).unwrap_or(0);
         let width = content.columns;
+        let height = content.rows;
         let point = |index: usize, axis: usize| (index as f32 + 0.5 - content.origin[axis]) / content.density[axis];
         let mut out = vec![0; content.pixels.len() * 4];
         let pixels = out.as_chunks_mut::<4>().0;
         let clamp = |[r, g, b, a]: [u8; 4]| [r.min(a), g.min(a), b.min(a), a];
-        let reveal = |line: &mut [[u8; 4]], start: usize| {
-            for (pixel, &source) in line.iter_mut().zip(&content.pixels[start..]) {
+        let reveal_slice = |dst: &mut [[u8; 4]], src: &[[u8; 4]]| {
+            let (out_blocks, out_rest) = dst.as_chunks_mut::<16>();
+            let (src_blocks, src_rest) = src.as_chunks::<16>();
+            for (ob, sb) in out_blocks.iter_mut().zip(src_blocks) {
+                let a0 = sb[0][3];
+                if a0 == 0 && sb.iter().all(|p| p[3] == 0) {
+                    continue;
+                }
+                if a0 == 255 && sb.iter().all(|p| p[3] == 255) {
+                    ob.copy_from_slice(sb);
+                } else {
+                    for (pixel, &source) in ob.iter_mut().zip(sb) {
+                        *pixel = clamp(source);
+                    }
+                }
+            }
+            for (pixel, &source) in out_rest.iter_mut().zip(src_rest) {
                 *pixel = clamp(source);
             }
         };
+        let stage = self.time / step;
+        let stage_mode = |s: f32| -> u8 {
+            if s < 0. {
+                0
+            } else if s >= 2. {
+                3
+            } else if s < 1. {
+                1
+            } else {
+                2
+            }
+        };
+        if rows == 0 {
+            let mode = stage_mode(stage);
+            if mode == 0 {
+                return out;
+            }
+            if mode == 3 {
+                let n_workers = par_workers(content.pixels.len().saturating_mul(4), height, 262_144, 350_000).min(8);
+                let band = strip_rows(height, n_workers);
+                par_strips(
+                    pixels.chunks_mut(band * width).zip(content.pixels.chunks(band * width)),
+                    n_workers,
+                    |(dst, src)| reveal_slice(dst, src),
+                );
+                return out;
+            }
+        }
         let at = |v: f32, i: usize, count: usize| {
             let index = floor(v / cell[i]).max(0.).min(grid[i] - 1.);
             (((index + 0.5) / grid[i] * count as f32) as usize).min(count - 1)
         };
-        let stage = self.time / step;
         let mut runs = Vec::new();
         if rows == 0 {
-            if stage < 0. {
-                return out;
-            }
-            if stage >= 2. {
-                reveal(pixels, 0);
-                return out;
-            }
             runs.push((0, width, 0));
         } else {
             let mut from = 0;
@@ -1549,46 +1585,112 @@ impl BuiltinShade<'_> {
             }
             runs.push((from, width, column));
         }
+        let grid_rows = rows.max(1);
+        let n_runs = runs.len();
+        let mut modes = vec![0u8; grid_rows * n_runs];
+        let mut need_kind = [false; 2];
+        let mut any_visible = false;
+        for row in 0..grid_rows {
+            let row_modes = &mut modes[row * n_runs..(row + 1) * n_runs];
+            for (ri, &(_, _, column)) in runs.iter().enumerate() {
+                let s = if rows == 0 { stage } else { (self.time - self.starts[row * self.columns + column]) / step };
+                let mode = stage_mode(s);
+                row_modes[ri] = mode;
+                any_visible |= mode != 0;
+                if mode == 1 {
+                    need_kind[0] = true;
+                } else if mode == 2 {
+                    need_kind[1] = true;
+                }
+            }
+        }
+        if !any_visible {
+            return out;
+        }
         let center = |v: f32, i: usize, parts: f32| {
             let block = cell[i] / parts;
             let shift = self.arguments[3][i] * block;
             (floor((v - shift) / block) + 0.5) * block + shift
         };
-        let mut centers: [Option<Vec<f32>>; 2] = [None, None];
-        let mut previous: Option<(usize, [u32; 2])> = None;
-        for y in 0..content.rows {
+        let build_spans = |kind: usize| -> (Vec<(f32, usize, usize)>, Vec<Range<usize>>) {
+            let parts = [coarse, fine][kind];
+            let xs: Vec<f32> = (0..width).map(|x| center(point(x, 0), 0, parts)).collect();
+            let mut spans = Vec::new();
+            let mut ranges = Vec::with_capacity(n_runs);
+            for &(from, to, _) in &runs {
+                let start_idx = spans.len();
+                let mut offset = from;
+                for span in xs[from..to].chunk_by(|a, b| a.to_bits() == b.to_bits()) {
+                    spans.push((span[0], offset, span.len()));
+                    offset += span.len();
+                }
+                ranges.push(start_idx..spans.len());
+            }
+            (spans, ranges)
+        };
+        let kind_data: [Option<(Vec<(f32, usize, usize)>, Vec<Range<usize>>)>; 2] = [
+            need_kind[0].then(|| build_spans(0)),
+            need_kind[1].then(|| build_spans(1)),
+        ];
+        let mut row_plan = Vec::with_capacity(height);
+        for y in 0..height {
             let py = point(y, 1);
             let row = if rows == 0 { 0 } else { at(py, 1, rows) };
-            let cy = [coarse, fine].map(|parts| center(py, 1, parts));
-            for &(from, to, column) in &runs {
-                let stage = if rows == 0 { stage } else { (self.time - self.starts[row * self.columns + column]) / step };
-                if stage < 0. {
-                    continue;
-                }
-                let start = y * width + from;
-                let end = y * width + to;
-                if stage >= 2. {
-                    reveal(&mut pixels[start..end], start);
-                    continue;
-                }
-                let kind = if stage < 1. { 0 } else { 1 };
-                if let Some((last, ys)) = previous && last == row && ys[kind] == cy[kind].to_bits() {
-                    pixels.copy_within(start - width..end - width, start);
-                } else {
-                    let xs = centers[kind].get_or_insert_with(|| {
-                        let parts = [coarse, fine][kind];
-                        (0..width).map(|x| center(point(x, 0), 0, parts)).collect()
-                    });
-                    let mut offset = start;
-                    for span in xs[from..to].chunk_by(|a, b| a.to_bits() == b.to_bits()) {
-                        let sample = content.sample([span[0], cy[kind]]).map(|v| (v * 255. + 0.5) as u8);
-                        pixels[offset..offset + span.len()].fill(clamp(sample));
-                        offset += span.len();
-                    }
-                }
-            }
-            previous = Some((row, cy.map(f32::to_bits)));
+            let cy0 = if need_kind[0] { center(py, 1, coarse) } else { 0. };
+            let cy1 = if need_kind[1] { center(py, 1, fine) } else { 0. };
+            row_plan.push((row, [cy0, cy1]));
         }
+        let sample_cost = usize::from(need_kind[0] || need_kind[1]) * 4 + 4;
+        let n_workers = par_workers(content.pixels.len().saturating_mul(sample_cost), height, 262_144, 350_000).min(8);
+        let band = strip_rows(height, n_workers);
+        par_strips(
+            pixels.chunks_mut(band * width).zip(content.pixels.chunks(band * width)).enumerate(),
+            n_workers,
+            |(bi, (out_chunk, src_chunk))| {
+                let y0 = bi * band;
+                let band_rows = out_chunk.len() / width;
+                let mut previous: Option<(usize, [u32; 2])> = None;
+                for ly in 0..band_rows {
+                    let (row, cy) = row_plan[y0 + ly];
+                    let row_modes = &modes[row * n_runs..(row + 1) * n_runs];
+                    let row_off = ly * width;
+                    let cy_bits = cy.map(f32::to_bits);
+                    let mut ri = 0;
+                    while ri < n_runs {
+                        let mode = row_modes[ri];
+                        if mode == 0 {
+                            ri += 1;
+                            continue;
+                        }
+                        let (from, mut to, _) = runs[ri];
+                        if mode == 3 {
+                            while ri + 1 < n_runs && row_modes[ri + 1] == 3 {
+                                ri += 1;
+                                to = runs[ri].1;
+                            }
+                            reveal_slice(&mut out_chunk[row_off + from..row_off + to], &src_chunk[row_off + from..row_off + to]);
+                            ri += 1;
+                            continue;
+                        }
+                        let kind = (mode - 1) as usize;
+                        if let Some((last, ys)) = previous
+                            && last == row
+                            && ys[kind] == cy_bits[kind]
+                        {
+                            out_chunk.copy_within(row_off - width + from..row_off - width + to, row_off + from);
+                        } else if let Some((spans, ranges)) = &kind_data[kind] {
+                            let cy_k = cy[kind];
+                            for &(sx, x_off, len) in &spans[ranges[ri].clone()] {
+                                let sample = content.sample([sx, cy_k]).map(|v| (v * 255. + 0.5) as u8);
+                                out_chunk[row_off + x_off..row_off + x_off + len].fill(clamp(sample));
+                            }
+                        }
+                        ri += 1;
+                    }
+                    previous = Some((row, cy_bits));
+                }
+            },
+        );
         out
     }
 
@@ -3697,6 +3799,194 @@ mod tests {
                 };
                 assert_eq!(shade.draw_base(&edge_content).unwrap(), glow_ref(&shade, &edge_content));
             }
+        }
+    }
+
+    #[test]
+    fn mosaic_fast_path_matches_reference_across_sizes_and_edges() {
+        let baseline_mosaic = |shade: &BuiltinShade<'_>, content: &Content<'_>| -> Vec<u8> {
+            let grid: [f32; 2] = from_fn(|i| shade.arguments[0][i].floor().max(1.));
+            let (step, coarse, fine) = (shade.number(1, 0.08), positive(shade.arguments[2][0], 2.), positive(shade.arguments[2][1], 4.));
+            let cell: [f32; 2] = from_fn(|i| shade.size[i] / grid[i]);
+            let rows = shade.starts.len().checked_div(shade.columns).unwrap_or(0);
+            let width = content.columns;
+            let point = |index: usize, axis: usize| (index as f32 + 0.5 - content.origin[axis]) / content.density[axis];
+            let mut out = vec![0; content.pixels.len() * 4];
+            let pixels = out.as_chunks_mut::<4>().0;
+            let clamp = |[r, g, b, a]: [u8; 4]| [r.min(a), g.min(a), b.min(a), a];
+            let reveal = |line: &mut [[u8; 4]], start: usize| {
+                for (pixel, &source) in line.iter_mut().zip(&content.pixels[start..]) {
+                    *pixel = clamp(source);
+                }
+            };
+            let at = |v: f32, i: usize, count: usize| {
+                let index = floor(v / cell[i]).max(0.).min(grid[i] - 1.);
+                (((index + 0.5) / grid[i] * count as f32) as usize).min(count - 1)
+            };
+            let stage = shade.time / step;
+            let mut runs = Vec::new();
+            if rows == 0 {
+                if stage < 0. {
+                    return out;
+                }
+                if stage >= 2. {
+                    reveal(pixels, 0);
+                    return out;
+                }
+                runs.push((0, width, 0));
+            } else {
+                let mut from = 0;
+                let mut column = at(point(0, 0), 0, shade.columns);
+                for x in 1..width {
+                    let next = at(point(x, 0), 0, shade.columns);
+                    if next != column {
+                        runs.push((from, x, column));
+                        from = x;
+                        column = next;
+                    }
+                }
+                runs.push((from, width, column));
+            }
+            let center = |v: f32, i: usize, parts: f32| {
+                let block = cell[i] / parts;
+                let shift = shade.arguments[3][i] * block;
+                (floor((v - shift) / block) + 0.5) * block + shift
+            };
+            let mut centers: [Option<Vec<f32>>; 2] = [None, None];
+            let mut previous: Option<(usize, [u32; 2])> = None;
+            for y in 0..content.rows {
+                let py = point(y, 1);
+                let row = if rows == 0 { 0 } else { at(py, 1, rows) };
+                let cy = [coarse, fine].map(|parts| center(py, 1, parts));
+                for &(from, to, column) in &runs {
+                    let stage = if rows == 0 { stage } else { (shade.time - shade.starts[row * shade.columns + column]) / step };
+                    if stage < 0. {
+                        continue;
+                    }
+                    let start = y * width + from;
+                    let end = y * width + to;
+                    if stage >= 2. {
+                        reveal(&mut pixels[start..end], start);
+                        continue;
+                    }
+                    let kind = if stage < 1. { 0 } else { 1 };
+                    if let Some((last, ys)) = previous && last == row && ys[kind] == cy[kind].to_bits() {
+                        pixels.copy_within(start - width..end - width, start);
+                    } else {
+                        let xs = centers[kind].get_or_insert_with(|| {
+                            let parts = [coarse, fine][kind];
+                            (0..width).map(|x| center(point(x, 0), 0, parts)).collect()
+                        });
+                        let mut offset = start;
+                        for span in xs[from..to].chunk_by(|a, b| a.to_bits() == b.to_bits()) {
+                            let sample = content.sample([span[0], cy[kind]]).map(|v| (v * 255. + 0.5) as u8);
+                            pixels[offset..offset + span.len()].fill(clamp(sample));
+                            offset += span.len();
+                        }
+                    }
+                }
+                previous = Some((row, cy.map(f32::to_bits)));
+            }
+            out
+        };
+        let mut seed = 0xd6e8_feb8_6659_fd93u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        let times = [-0.2, -0.0, 0.0, 0.04, 0.08, 0.12, 0.16, 0.25, 0.5, 1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let starts_4x3: [f32; 12] = [-0.5, 0.0, 0.06, 0.14, 0.22, 0.30, 0.02, 0.18, 0.40, 0.10, f32::NAN, f32::INFINITY];
+        let starts_hidden: [f32; 12] = [10.0; 12];
+        for &(w, h) in &[(1usize, 1usize), (17, 3), (32, 31), (64, 65), (97, 53)] {
+            for mode in 0..3 {
+                let pixels: Vec<[u8; 4]> = (0..w * h)
+                    .map(|i| {
+                        let v = next().to_le_bytes();
+                        let a = match mode {
+                            0 => 255,
+                            1 => 0,
+                            _ => match (i / 16) % 4 {
+                                0 => 0,
+                                1 => 255,
+                                _ => v[3],
+                            },
+                        };
+                        [v[0], v[1], v[2], a]
+                    })
+                    .collect();
+                for &(density, origin) in &[
+                    ([1.0, 1.0], [0.0, 0.0]),
+                    ([2.0, 2.0], [0.3, -1.7]),
+                    ([0.75, 1.25], [-0.0, 5.25]),
+                ] {
+                    let content = Content { pixels: &pixels, columns: w, rows: h, origin, density };
+                    let size = [w as f32 / density[0], h as f32 / density[1]];
+                    for &(starts, cols) in &[(&[][..], 0usize), (&starts_4x3[..], 4usize), (&starts_hidden[..], 4usize)] {
+                        for &shift in &[[0.0, 0.0, 0.0, 0.0], [0.25, -0.5, 0.0, 0.0]] {
+                            for &step in &[0.08, 0.0, f32::NAN] {
+                                for &time in &times {
+                                    let shade = BuiltinShade {
+                                        kind: Builtin::Mosaic,
+                                        time,
+                                        size,
+                                        arguments: arguments(&[[4.0, 3.0, 0.0, 0.0], [step, 0.0, 0.0, 0.0], [2.0, 4.0, 0.0, 0.0], shift]),
+                                        starts,
+                                        columns: cols,
+                                        passes: &[],
+                                    };
+                                    assert_eq!(
+                                        shade.draw_base(&content).unwrap(),
+                                        baseline_mosaic(&shade, &content),
+                                        "mosaic mismatch {w}x{h} mode={mode} d={density:?} o={origin:?} cols={cols} shift={shift:?} step={step} time={time}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let edge_pixels: Vec<[u8; 4]> = (0..64 * 32).map(|i| [(i * 17) as u8, (i * 31) as u8, (i * 53) as u8, (i * 7) as u8]).collect();
+        for &(density, origin) in &[([1.0, -1.0], [0.0, 100.0]), ([-1.5, 0.5], [10.0, -5.0]), ([f32::MIN_POSITIVE, 2.0], [0.0, 0.0])] {
+            let content = Content { pixels: &edge_pixels, columns: 64, rows: 32, origin, density };
+            let shade = BuiltinShade {
+                kind: Builtin::Mosaic,
+                time: 0.12,
+                size: [64.0, 32.0],
+                arguments: arguments(&[[4.0, 2.0, 0.0, 0.0], [0.08, 0.0, 0.0, 0.0], [2.0, 4.0, 0.0, 0.0]]),
+                starts: &starts_4x3,
+                columns: 4,
+                passes: &[],
+            };
+            assert_eq!(shade.mosaic(&content), baseline_mosaic(&shade, &content));
+        }
+        let large_pixels: Vec<[u8; 4]> = (0..640 * 480)
+            .map(|i| {
+                let a = match (i / 16) % 4 {
+                    0 => 0,
+                    1 => 255,
+                    _ => (i * 29) as u8,
+                };
+                [(i * 13) as u8, (i * 37) as u8, (i * 71) as u8, a]
+            })
+            .collect();
+        let large_content = Content { pixels: &large_pixels, columns: 640, rows: 480, origin: [0.0, 0.0], density: [1.0, 1.0] };
+        for &(starts, cols, time) in &[
+            (&[][..], 0usize, 0.5),
+            (&[][..], 0usize, 0.04),
+            (&[][..], 0usize, 0.12),
+            (&starts_4x3[..], 4usize, 0.18),
+        ] {
+            let shade = BuiltinShade {
+                kind: Builtin::Mosaic,
+                time,
+                size: [640.0, 480.0],
+                arguments: arguments(&[[16.0, 12.0, 0.0, 0.0], [0.08, 0.0, 0.0, 0.0], [2.0, 4.0, 0.0, 0.0]]),
+                starts,
+                columns: cols,
+                passes: &[],
+            };
+            assert_eq!(shade.draw_base(&large_content).unwrap(), baseline_mosaic(&shade, &large_content));
         }
     }
 }
