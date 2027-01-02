@@ -1940,3 +1940,28 @@ fn return_in_pull_quote_author_does_not_leave_or_edit_quote_body() {
     in_body.execute(enter);
     assert_state(&in_body, "pull('a','me') ''", 8);
 }
+
+#[test]
+fn table_inside_quote_keeps_table_rules_for_quote_delete_and_paste() {
+    let cell_doc = || vec![quote(vec![table(["ab", "cd"])])];
+    let cell_start = |ed: &Editor| ed.document().position(&BlockId("ap".into()), Field::Text, 0).unwrap();
+
+    let mut wrapped = editor(cell_doc(), 0, 0);
+    let start = cell_start(&wrapped);
+    wrapped.execute(Command::Select { anchor: start, head: start });
+    wrapped.execute(Command::Quote);
+    assert_eq!(shape(&wrapped.document().blocks), "quote(table('ab'|'cd'))");
+
+    let mut deleted = editor(cell_doc(), 0, 0);
+    deleted.execute(Command::Select { anchor: start, head: start });
+    deleted.execute(Command::DeleteBackward);
+    assert_eq!(shape(&deleted.document().blocks), "quote(table('ab'|'cd'))");
+
+    let mut pasted = editor(cell_doc(), 0, 0);
+    pasted.execute(Command::Select { anchor: start, head: start });
+    pasted.execute(Command::Paste {
+        blocks: vec![block("c", Kind::Code { language: None, runs: run("x") })],
+        present_media: Vec::new(),
+    });
+    assert_eq!(shape(&pasted.document().blocks), "quote(table('xab'|'cd'))");
+}

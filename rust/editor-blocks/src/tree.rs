@@ -301,8 +301,21 @@ impl Document {
     }
 
     fn inside(&self, position: usize, container: fn(&Kind) -> bool) -> bool {
-        self.top(position)
-            .is_some_and(|(_, start, block)| container(&block.kind) && block.offset_of(start, position, true).is_some())
+        let mut stack = Stack::new();
+        loop {
+            let (blocks, base) = self.stack(&stack);
+            let Some((index, start, block)) = last_at(blocks, base, position) else { return false };
+            if container(&block.kind) && block.offset_of(start, position, true).is_some() {
+                return true;
+            }
+            if position <= start || position >= start + block.node_size() {
+                return false;
+            }
+            match &block.kind {
+                Kind::Quote { collapsed: false, .. } => stack.push(Step::Quote(index)),
+                _ => return false,
+            }
+        }
     }
 
     pub(crate) fn inside_quote(&self, position: usize) -> bool {

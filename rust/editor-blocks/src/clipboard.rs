@@ -514,7 +514,7 @@ impl Editor {
     /// Puts pasted blocks into the paragraph at the caret, joining its two halves to the outer ones. Where
     /// blocks can't go, their text does.
     fn splice(&mut self, blocks: &[Block], flat: Vec<Block>) {
-        let quoted = self.document.inside_quote(self.head);
+        let quoted = self.document.inside_quote(self.head) && !self.document.inside_table(self.head);
         let fits = |block: &Block| matches!(block.kind, Kind::Paragraph(_) | Kind::Code { .. });
         let spot = self.document.active(self.head).filter(|spot| {
             let place = if quoted { flat.iter().all(fits) } else { spot.stack.is_empty() };
